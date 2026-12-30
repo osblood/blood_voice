@@ -35,9 +35,9 @@ fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32, coded: bool) -> Ve
         let col = h * dh
         let q = Vec.with_capacity<f32>(t * dh)
         for i in 0..t { for j in 0..dh { q.push(qkv[i * 3 * d + col + j] * scale) } }
-        let att = if coded { scores(q, t, qkv, dh, 3 * d, d + col) } else { product(q, t, Packed.rows(qkv, t, dh, 3 * d, d + col), []) }
+        let att = scores(coded, q, t, qkv, dh, 3 * d, d + col)
         for i in 0..t { softmax(mut att.slice_mut(i * t, (i + 1) * t)) }
-        let got = if coded { weighed(att, t, qkv, dh, 3 * d, 2 * d + col) } else { product(att, t, Packed.cols(qkv, t, dh, 3 * d, 2 * d + col), []) }
+        let got = weighed(coded, att, t, qkv, dh, 3 * d, 2 * d + col)
         for i in 0..t { for j in 0..dh { out[i * d + col + j] = got[i * dh + j] } }
     }
     out

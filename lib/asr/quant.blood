@@ -484,9 +484,9 @@ fn together(two: [f32], n: u64, bias: [f32], mut out: [f32]) {
 /// From this many moments on, attention is worth rounding.
 const MANY_MOMENTS: u64 = 128
 
-/// t rows of `dh` questions times the t offers that lie in `x`, each `stride` apart from `col` on: t x t.
-fn scores(q: [f32], t: u64, x: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    if t < MANY_MOMENTS || dh < 16 || dh % 16 != 0 { return product(q, t, Packed.rows(x, t, dh, stride, col), []) }
+/// `coded`: with 8 bits, when there are enough moments. t rows of `dh` questions times the t offers that lie in `x`, each `stride` apart from `col` on: t x t.
+fn scores(coded: bool, q: [f32], t: u64, x: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if !coded || t < MANY_MOMENTS || dh < 16 || dh % 16 != 0 { return product(q, t, Packed.rows(x, t, dh, stride, col), []) }
     let g: u64 = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 }
     let w = Quant.room(t, dh, g)
     for j in 0..t { for c in 0..dh / g { w.put(j, c, x[j * stride + col + c * g..j * stride + col + (c + 1) * g]) } }
@@ -494,8 +494,8 @@ fn scores(q: [f32], t: u64, x: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32
 }
 
 /// t x t weights times the `dh` columns of `v` from `col` on.
-fn weighed(att: [f32], t: u64, v: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    if t < MANY_MOMENTS { return product(att, t, Packed.cols(v, t, dh, stride, col), []) }
+fn weighed(coded: bool, att: [f32], t: u64, v: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if !coded || t < MANY_MOMENTS { return product(att, t, Packed.cols(v, t, dh, stride, col), []) }
     let g: u64 = 64
     let k = (t + g - 1) / g * g
     let w = Quant.room(dh, k, g)

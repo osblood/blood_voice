@@ -35,11 +35,11 @@ fn read_model(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { asr.B
     std.sys.Fs.read("$dir/$name") catch { _ => fail asr.Bad { why: "No $name in $dir. Run `make models` in blood_voice." } }
 }
 
-fn load_detector(dir: str) -> asr.Detector needs { std.sys.Fs } fails { asr.Bad } { asr.Detector.parse(read_model(dir, "tinylid.bin.gz")?, read_model(dir, VAD)?)? }
+fn load_detector(dir: str, floats: bool = false) -> asr.Detector needs { std.sys.Fs } fails { asr.Bad } { asr.Detector.parse(read_model(dir, "tinylid.bin.gz")?, read_model(dir, VAD)?, floats)? }
 
 fn load_paragraphs(dir: str) -> asr.Paragraphs needs { std.sys.Fs } fails { asr.Bad } { asr.Paragraphs.parse(read_model(dir, "tinypar.tpar.gz")?)? }
 
-fn load_models(dir: str, lang: str) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } { asr.Models.parse(read_model(dir, model_of(lang))?, read_model(dir, VAD)?)? }
+fn load_models(dir: str, lang: str, floats: bool = false) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } { asr.Models.parse(read_model(dir, model_of(lang))?, read_model(dir, VAD)?, floats)? }
 
 /// A WAV file as 16 kHz, one channel.
 fn load_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } {

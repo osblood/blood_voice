@@ -4,8 +4,9 @@
     compare.py            all parts
     compare.py words names   only those parts: words, greedy, names, language, paragraphs, long, speed
 
-"The same" is: tinyasr with the same arithmetic (TINYASR_FLOAT=1, see referee.py) gives the same words, and each time stamp
-is the same to 0.01 s. Word errors are counted against what the people read, without punctuation and capitals.
+"The same" is: with 32-bit floats on both sides (hvoice --floats, and TINYASR_FLOAT=1, see referee.py) the words are equal, and
+each time stamp to 0.01 s. That shows whether the port is right. As they are used, both calculate with 8 bits, and round in
+another order: there we count word errors, against what the people read, without punctuation and capitals.
 """
 import collections, concurrent.futures, datetime, os, platform, re, subprocess, sys, unicodedata, wave
 
@@ -53,9 +54,9 @@ def words(r):
     return out
 
 
-def ours(path, lang, beam=4, names="", mend=False):
+def ours(path, lang, beam=4, names="", mend=False, floats=True):
     """`mend`: as the window does it, with our safety net for speech without words. Without: what tinyasr does, and no more."""
-    return run([OURS, "--file", path, "--lang", code(lang), "--beam", str(beam)] + (["--names", names] if names else []) + ([] if mend else ["--as-tinyasr"]))
+    return run([OURS, "--file", path, "--lang", code(lang), "--beam", str(beam)] + (["--names", names] if names else []) + ([] if mend else ["--as-tinyasr"]) + (["--floats"] if floats else []))
 
 
 def theirs(path, lang, beam=4, names="", floats=True, cores=1): return run([THEIRS, "words", model(lang), VAD, path, code(lang), str(beam), names], floats, cores)
@@ -102,17 +103,18 @@ def part_words(pool, beam=4):
     def one(p):
         lang, n, text, path = p
         a, b = words(ours(path, lang, beam)), words(theirs(path, lang, beam))
-        c, d = words(theirs(path, lang, beam, floats=False)), words(ours(path, lang, beam, mend=True))
+        c, d, e = words(theirs(path, lang, beam, floats=False)), words(ours(path, lang, beam, mend=True, floats=False)), words(ours(path, lang, beam, floats=False))
         w = bare(text)
-        return lang, *same(f"{n}, beam {beam}", a, b), len(w), *(errors(w, bare(" ".join(x[0] for x in y))) for y in (d, c))
+        return lang, *same(f"{n}, beam {beam}", a, b), len(w), *(errors(w, bare(" ".join(x[0] for x in y))) for y in (d, c, e)), [x[0] for x in e] == [x[0] for x in c]
     sums = collections.OrderedDict()
     for lang, *v in pool.map(one, speech()):
-        s = sums.setdefault(lang, [0] * 6)
+        s = sums.setdefault(lang, [0] * 8)
         for i, x in enumerate([1, *v]): s[i] += x
-    rows = [[NAMES[l], s[0], f"{s[1]} of {s[0]}", f"{s[2]} of {s[0]}", percent(s[4], s[3]), percent(s[5], s[3])] for l, s in sums.items()]
-    t = [sum(s[i] for s in sums.values()) for i in range(6)]
-    rows.append(["**All**", t[0], f"**{t[1]} of {t[0]}**", f"**{t[2]} of {t[0]}**", percent(t[4], t[3]), percent(t[5], t[3])])
-    return table(["Language", "Recordings", "Same words", "Same times", "Wrong words, blood_voice", "Wrong words, tinyasr as shipped"], rows)
+    rows = [[NAMES[l], s[0], f"{s[1]} of {s[0]}", f"{s[2]} of {s[0]}", f"{s[7]} of {s[0]}", percent(s[4], s[3]), percent(s[5], s[3])] for l, s in sums.items()]
+    t = [sum(s[i] for s in sums.values()) for i in range(8)]
+    if t[6] > t[5] + t[3] / 100: failed.append(f"beam {beam}, 8 bits: {t[6]} wrong words, tinyasr {t[5]}, of {t[3]}")
+    rows.append(["**All**", t[0], f"**{t[1]} of {t[0]}**", f"**{t[2]} of {t[0]}**", f"{t[7]} of {t[0]}", percent(t[4], t[3]), percent(t[5], t[3])])
+    return table(["Language", "Recordings", "Same words, floats", "Same times, floats", "Same words, 8 bits", "Wrong words, blood_voice", "Wrong words, tinyasr"], rows)
 
 
 def part_greedy(pool): return part_words(pool, 1)
@@ -155,7 +157,7 @@ def part_language(pool):
         half = [(paths[i::6], i) for i in range(6)]
         def ask(args): return lambda h: [l.split() for l in run(args + h[0]).stdout.splitlines()]
         got = []
-        for args in ([OURS, "--which", ",".join(FIVE)], [THEIRS, "lang", lid, VAD, ",".join(FIVE)]):
+        for args in ([OURS, "--floats", "--which", ",".join(FIVE)], [THEIRS, "lang", lid, VAD, ",".join(FIVE)]):
             r = [None] * len(paths)
             for (_, i), part in zip(half, pool.map(ask(args), half)): r[i::6] = part
             got.append(r)
@@ -208,11 +210,11 @@ def part_long(pool):
     def one(lang):
         path = join(lang)
         a, b = words(ours(path, lang)), words(theirs(path, lang))
-        c = words(ours(path, lang, mend=True))
+        d, c = words(ours(path, lang, floats=False)), words(ours(path, lang, mend=True, floats=False))
         text = bare(" ".join(s[2] for s in speech() if s[0] == lang))
         with wave.open(path) as r: minutes = r.getnframes() / 960000
-        return [f"{NAMES[lang]}, {minutes:.1f} minutes", len(a), *("yes" if x else "**no**" for x in same(f"long {lang}", a, b)), *(percent(errors(text, bare(" ".join(x[0] for x in y))), len(text)) for y in (a, c))]
-    return table(["Recording", "Words", "Same words", "Same times", "Wrong words as tinyasr", "Wrong words with the safety net"], list(pool.map(one, ("nl", "en"))))
+        return [f"{NAMES[lang]}, {minutes:.1f} minutes", len(a), *("yes" if x else "**no**" for x in same(f"long {lang}", a, b)), *(percent(errors(text, bare(" ".join(x[0] for x in y))), len(text)) for y in (d, c))]
+    return table(["Recording", "Words", "Same words, floats", "Same times, floats", "Wrong words as tinyasr", "Wrong words with the safety net"], list(pool.map(one, ("nl", "en"))))
 
 
 def part_speed(_):
@@ -223,11 +225,11 @@ def part_speed(_):
     rows = []
     for lang in ("nl", "en"):
         path = join(lang)
-        a = best(lambda: ours(path, lang, mend=True))
+        a = best(lambda: ours(path, lang, mend=True, floats=False))
         b, c = (best(lambda: theirs(path, lang, floats=False, cores=n)) for n in (1, 6))
         rows.append([f"{NAMES[lang]}, {a[1] / 60000:.1f} minutes"] + [f"{x[2] / 1000:.1f} s ({x[1] / x[2]:.0f} times as fast as speech)" for x in (a, b, c)])
         rows.append([f"Loading the model for {NAMES[lang]}"] + [f"{x[0] / 1000:.2f} s" for x in (a, b, c)])
-    return table(["", "blood_voice, all cores", "tinyasr as shipped, 1 core", "tinyasr, 6 cores"], rows)
+    return table(["", "blood_voice, all cores", "tinyasr, 1 core", "tinyasr, 6 cores"], rows)
 
 
 PARTS = [("words", "The words"), ("greedy", "The words, with the fast search (`--beam 1`)"), ("long", "One long recording"),

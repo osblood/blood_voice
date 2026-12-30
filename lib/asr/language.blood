@@ -53,7 +53,7 @@ fn Cursor.layer(mut c: Cursor, b: [u8], n: u64, k: u64, bias: bool) -> Linear fa
     let w = c.values(b, n, k)?
     let o: Vec<f32> = if bias { c.values(b, n, 1)? } else { [] }
     let group = if b[start] == 1 { u32_at(b, start + 9).to_u64() } else { 0 }
-    if group == 0 || group % 16 != 0 || k % group != 0 { return Linear.new(w, n, k, move o) }
+    if c.floats || group == 0 || group % 16 != 0 || k % group != 0 { return Linear.new(w, n, k, move o) }
     // Weights of 4 bits stay codes: after the kind, the shape and the group come the scales, and then the codes.
     let q = Quant.room(n, k, group)
     let codes = start + 13 + n * k / group * 2
@@ -89,10 +89,10 @@ fn waves() -> Linear {
 }
 
 /// From the bytes of tinylid.bin and silero_vad.onnx, packed with gzip or not.
-pub fn Detector.parse(move model: Vec<u8>, move vad: Vec<u8>) -> Detector fails { Bad } {
+pub fn Detector.parse(move model: Vec<u8>, move vad: Vec<u8>, floats: bool = false) -> Detector fails { Bad } {
     let b = unpacked(move model)?
     if b.len() < 32 || b[0] != 0x54 || b[1] != 0x4c || b[2] != 0x49 || b[3] != 0x44 { fail Bad { why: "not a language model (tinylid)" } }
-    let c = Cursor { at: 4 }
+    let c = Cursor { at: 4, floats }
     if c.word(b)? != 1 { fail Bad { why: "language model: a version it does not know" } }
     let bands = c.word(b)?
     let d = c.word(b)?
@@ -272,7 +272,7 @@ fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> needs { std.tasks.Ta
             all.append_copy(k.slice(i * l.d, (i + 1) * l.d))
             all.append_copy(v.slice(i * l.d, (i + 1) * l.d))
         }
-        add(mut y, layer.o.apply(attend(all, t, l.d, l.heads, scale, true), t))
+        add(mut y, layer.o.apply(attend(all, t, l.d, l.heads, scale, layer.o.is_coded()), t))
         let f = y.clone()
         layer.n2.apply(mut f)
         let wide = layer.up.apply(f, t)

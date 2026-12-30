@@ -189,6 +189,9 @@ fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { std.tasks.Tasks
     }
 }
 
+/// Whether it calculates with 8 or 16 bits.
+fn Linear.is_coded(l: Linear) -> bool { !(l.w is .Real { .. }) }
+
 /// The same on this core alone: for a part of the rows, inside a step that is shared out already.
 fn Linear.here(l: Linear, x: [f32], m: u64) -> Vec<f32> {
     let out = Vec.filled<f32>(m * l.n, 0.0)

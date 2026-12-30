@@ -19,7 +19,7 @@ letter for letter, and each time stamp to 0.01 s.
 | words | all words, with the careful search |
 | greedy | all words, with the fast search |
 | long | one recording of minutes: where it cuts, and what it keeps from one piece to the next |
-| names | the words, with six names in the list: three that are said, and three that are not |
+| names | the words, with six names in the list: three that are said, and three that are not. All with floats |
 | language | which language it is, and how sure, to 0.001 |
 | paragraphs | each place where a line or a paragraph begins |
 | speed | nothing: it only measures, one program after the other |
@@ -31,13 +31,28 @@ What they read is known, so we can count the **wrong words** too: a word that is
 other than what was read, without looking at capitals and punctuation. A number in figures counts as wrong when the text has it
 in words.
 
-# The referee uses the same arithmetic
+# With floats, and with 8 bits
 
-tinyasr calculates with 8-bit numbers to be fast. blood_voice uses 32-bit floats. That gives now and then another word, and it
-is not a mistake of either. So for the question *is the port right?* tinyasr is built with a switch that turns its 8-bit
-arithmetic off. For the question *which one is better?* we compare with tinyasr as it is shipped.
+Both programs calculate with 8-bit numbers to be fast. Then the last digit of a sum depends on the order of the work, and now
+and then that gives another word. It is not a mistake of either: tinyasr has several 8-bit versions, for different processors,
+and they differ as much from each other. So there are two questions:
 
-How close they are inside, for one Dutch recording:
+| Question | How it is answered |
+|---|---|
+| Is the port right? | Both calculate with 32-bit floats: `hvoice --floats`, and a switch in tinyasr. All must be **the same** |
+| Is it as good, as people use it? | Both with 8 bits. We count the wrong words. More than 1% more than tinyasr is an error |
+
+How often 190 recordings gave the same words, with 8 bits, on 30 December 2026:
+
+| | tinyasr as shipped (`dot`) | tinyasr `i8mm` | tinyasr `neon` |
+|---|---|---|---|
+| blood_voice | 169 | 175 | 176 |
+| tinyasr as shipped (`dot`) | 190 | 175 | 165 |
+| tinyasr `i8mm` | 175 | 190 | 171 |
+
+Wrong words, of 4603: blood_voice 511, tinyasr as shipped 511, `i8mm` 513, `neon` 518.
+
+How close they are inside with floats, for one Dutch recording:
 
 | Step | Largest difference |
 |---|---|
@@ -46,7 +61,7 @@ How close they are inside, for one Dutch recording:
 
 # What the unit tests look at
 
-- the arithmetic, against simple versions of the same
+- the arithmetic, against simple versions of the same: with floats, with 8 bits and with 16
 - the rules for quotes, capitals and the ends of sentences, with the cases of tinyasr
 - names: a whole name keeps its bonus, and a part of one gives all of it back
 - damaged and cut-off model files: refused, never a crash
@@ -64,5 +79,4 @@ How close they are inside, for one Dutch recording:
 |---|---|
 | models with an LSTM, and languages without spaces | none of our languages has them. Such a file is refused with a message |
 | the session with a streaming encoder | the window hears the open sentence again instead, with the full model |
-| 8-bit arithmetic | only faster. Work on several cores is there, and gives the same result for any number of them |
 | finding names in a loose text, such as a chat title | here one gives the names |

@@ -96,7 +96,7 @@ fn Attention.head(a: Attention, h: u64, y: [f32], w: u64, p: [f32], t: u64, qdim
     let q = Vec.filled<f32>(t * a.qd, 0.0)
     let runs = Vec.filled<f32>(a.pd * np, 0.0)
     for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + h * a.qd + c] } }
-    let score = scores(q, t, y, a.qd, w, qdim + h * a.qd)
+    let score = scores(a.inp.is_coded(), q, t, y, a.qd, w, qdim + h * a.qd)
     // Frame i sees frame j at place t - 1 - i + j.
     for n in 0..np { for c in 0..a.pd { runs[c * np + n] = p[(n * a.heads + h) * a.pd + c] } }
     for i in 0..t {
@@ -114,11 +114,11 @@ fn upto(n: u64) -> Vec<u64> {
 }
 
 /// For each head its weights (t x t, one after another) times its d columns of `v`.
-fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+fn mix(coded: bool, weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let w = heads * d
-    if heads == 1 { return weighed(weights[0..t * t], t, v, d, d, 0) }
+    if heads == 1 { return weighed(coded, weights[0..t * t], t, v, d, d, 0) }
     let out = Vec.filled<f32>(t * w, 0.0)
-    let parts = std.tasks.par_map(upto(heads)) { h => weighed(weights[h * t * t..(h + 1) * t * t], t, v, d, w, h * d) }
+    let parts = std.tasks.par_map(upto(heads)) { h => weighed(coded, weights[h * t * t..(h + 1) * t * t], t, v, d, w, h * d) }
     for h in 0..heads {
         let o: [f32] = parts[h]
         for i in 0..t { for c in 0..d { out[i * w + h * d + c] = o[i * d + c] } }
@@ -128,7 +128,7 @@ fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs {
 
 fn Feed.look(f: Feed, mut x: [f32], t: u64, weights: [f32], heads: u64) needs { std.tasks.Tasks } {
     let v = f.inp.apply(x, t)
-    f.out.add_to(mut x, mix(weights, heads, t, v, f.inp.n / heads), t)
+    f.out.add_to(mut x, mix(f.inp.is_coded(), weights, heads, t, v, f.inp.n / heads), t)
 }
 
 /// The same with a gate before and after, and only the first head.
@@ -140,7 +140,7 @@ fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) needs { std.tasks.T
         let r = z[i * 3 * d..(i + 1) * 3 * d]
         for c in 0..d { v[i * d + c] = r[d + c] * tanh(r[c]) }
     }
-    let o = mix(weights, 1, t, v, d)
+    let o = mix(f.inp.is_coded(), weights, 1, t, v, d)
     for i in 0..t {
         let r = z[(i * 3 + 2) * d..(i * 3 + 3) * d]
         for c in 0..d { o[i * d + c] = o[i * d + c] * r[c] }

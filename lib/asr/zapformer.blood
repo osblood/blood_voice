@@ -128,7 +128,7 @@ fn Look.add_to(a: Look, mut x: [f32], orig: Vec<f32>, t: u64, tones: Packed) nee
     let parts = std.tasks.par_map(upto(h)) { hh => a.head(hh, y, place, t) }
     let weights: Vec<f32> = Vec.with_capacity(h * t * t)
     for p in parts { weights.append_copy(p) }
-    let o = mix(weights, h, t, v, a.vd)
+    let o = mix(a.qkp.is_coded(), weights, h, t, v, a.vd)
     add_means(mut o, v, a.mean)
     let d = a.out.n
     let rows = share(t, t * d * vdim)
@@ -152,7 +152,7 @@ fn Look.head(a: Look, hh: u64, y: [f32], place: [f32], t: u64) -> Vec<f32> needs
     let by = 1.0 / std.f32.sqrt(a.qd.to_f32())
     let q = Vec.filled<f32>(t * a.qd, 0.0)
     for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + hh * a.qd + c] * by } }
-    let score = scores(q, t, y, a.qd, w, (h + hh) * a.qd)
+    let score = scores(a.qkp.is_coded(), q, t, y, a.qd, w, (h + hh) * a.qd)
     for i in 0..t {
         for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * h * a.qd + hh * a.pd + c], place, (hh * a.pd + c) * lags + t - 1 - i, t) }
         softmax(mut score.slice_mut(i * t, (i + 1) * t))

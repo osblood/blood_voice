@@ -4,41 +4,41 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 
 ## The words
 
-| Language | Recordings | Same words | Same times | Wrong words, blood_voice | Wrong words, tinyasr as shipped |
-| --- | --- | --- | --- | --- | --- |
-| Dutch | 40 | 40 of 40 | 40 of 40 | 12.4% | 12.1% |
-| English | 40 | 40 of 40 | 40 of 40 | 7.2% | 7.2% |
-| Portuguese | 20 | 20 of 20 | 20 of 20 | 9.6% | 9.6% |
-| Spanish | 20 | 20 of 20 | 20 of 20 | 6.6% | 6.0% |
-| Italian | 20 | 20 of 20 | 20 of 20 | 18.7% | 18.6% |
-| Swedish | 10 | 10 of 10 | 10 of 10 | 17.5% | 17.5% |
-| Danish | 10 | 10 of 10 | 10 of 10 | 15.7% | 15.7% |
-| Norwegian | 10 | 10 of 10 | 10 of 10 | 7.6% | 7.6% |
-| Icelandic | 10 | 10 of 10 | 10 of 10 | 11.0% | 11.0% |
-| Afrikaans | 10 | 10 of 10 | 10 of 10 | 10.4% | 10.8% |
-| **All** | 190 | **190 of 190** | **190 of 190** | 11.2% | 11.1% |
+| Language | Recordings | Same words, floats | Same times, floats | Same words, 8 bits | Wrong words, blood_voice | Wrong words, tinyasr |
+| --- | --- | --- | --- | --- | --- | --- |
+| Dutch | 40 | 40 of 40 | 40 of 40 | 33 of 40 | 12.4% | 12.1% |
+| English | 40 | 40 of 40 | 40 of 40 | 39 of 40 | 7.2% | 7.2% |
+| Portuguese | 20 | 20 of 20 | 20 of 20 | 20 of 20 | 9.6% | 9.6% |
+| Spanish | 20 | 20 of 20 | 20 of 20 | 17 of 20 | 5.8% | 6.0% |
+| Italian | 20 | 20 of 20 | 20 of 20 | 16 of 20 | 18.6% | 18.6% |
+| Swedish | 10 | 10 of 10 | 10 of 10 | 8 of 10 | 16.6% | 17.5% |
+| Danish | 10 | 10 of 10 | 10 of 10 | 8 of 10 | 16.3% | 15.7% |
+| Norwegian | 10 | 10 of 10 | 10 of 10 | 9 of 10 | 7.6% | 7.6% |
+| Icelandic | 10 | 10 of 10 | 10 of 10 | 9 of 10 | 11.0% | 11.0% |
+| Afrikaans | 10 | 10 of 10 | 10 of 10 | 10 of 10 | 10.8% | 10.8% |
+| **All** | 190 | **190 of 190** | **190 of 190** | 169 of 190 | 11.1% | 11.1% |
 
 ## The words, with the fast search (`--beam 1`)
 
-| Language | Recordings | Same words | Same times | Wrong words, blood_voice | Wrong words, tinyasr as shipped |
-| --- | --- | --- | --- | --- | --- |
-| Dutch | 40 | 40 of 40 | 40 of 40 | 13.1% | 13.2% |
-| English | 40 | 40 of 40 | 40 of 40 | 7.7% | 7.5% |
-| Portuguese | 20 | 20 of 20 | 20 of 20 | 10.2% | 10.0% |
-| Spanish | 20 | 20 of 20 | 20 of 20 | 5.4% | 5.4% |
-| Italian | 20 | 20 of 20 | 20 of 20 | 19.6% | 20.0% |
-| Swedish | 10 | 10 of 10 | 10 of 10 | 18.4% | 18.4% |
-| Danish | 10 | 10 of 10 | 10 of 10 | 15.7% | 15.1% |
-| Norwegian | 10 | 10 of 10 | 10 of 10 | 7.6% | 7.6% |
-| Icelandic | 10 | 10 of 10 | 10 of 10 | 13.2% | 12.8% |
-| Afrikaans | 10 | 10 of 10 | 10 of 10 | 10.8% | 10.4% |
-| **All** | 190 | **190 of 190** | **190 of 190** | 11.7% | 11.6% |
+| Language | Recordings | Same words, floats | Same times, floats | Same words, 8 bits | Wrong words, blood_voice | Wrong words, tinyasr |
+| --- | --- | --- | --- | --- | --- | --- |
+| Dutch | 40 | 40 of 40 | 40 of 40 | 31 of 40 | 13.3% | 13.2% |
+| English | 40 | 40 of 40 | 40 of 40 | 39 of 40 | 7.4% | 7.5% |
+| Portuguese | 20 | 20 of 20 | 20 of 20 | 19 of 20 | 10.0% | 10.0% |
+| Spanish | 20 | 20 of 20 | 20 of 20 | 19 of 20 | 5.4% | 5.4% |
+| Italian | 20 | 20 of 20 | 20 of 20 | 17 of 20 | 19.7% | 20.0% |
+| Swedish | 10 | 10 of 10 | 10 of 10 | 8 of 10 | 17.5% | 18.4% |
+| Danish | 10 | 10 of 10 | 10 of 10 | 7 of 10 | 16.3% | 15.1% |
+| Norwegian | 10 | 10 of 10 | 10 of 10 | 9 of 10 | 7.6% | 7.6% |
+| Icelandic | 10 | 10 of 10 | 10 of 10 | 8 of 10 | 13.7% | 12.8% |
+| Afrikaans | 10 | 10 of 10 | 10 of 10 | 9 of 10 | 10.8% | 10.4% |
+| **All** | 190 | **190 of 190** | **190 of 190** | 166 of 190 | 11.7% | 11.6% |
 
 ## One long recording
 
-| Recording | Words | Same words | Same times | Wrong words as tinyasr | Wrong words with the safety net |
+| Recording | Words | Same words, floats | Same times, floats | Wrong words as tinyasr | Wrong words with the safety net |
 | --- | --- | --- | --- | --- | --- |
-| Dutch, 6.6 minutes | 807 | yes | yes | 21.4% | 14.7% |
+| Dutch, 6.6 minutes | 807 | yes | yes | 21.8% | 15.0% |
 | English, 5.9 minutes | 810 | yes | yes | 7.2% | 7.2% |
 
 ## Names to expect
@@ -79,9 +79,9 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 
 ## Speed
 
-|  | blood_voice, all cores | tinyasr as shipped, 1 core | tinyasr, 6 cores |
+|  | blood_voice, all cores | tinyasr, 1 core | tinyasr, 6 cores |
 | --- | --- | --- | --- |
-| Dutch, 6.6 minutes | 8.5 s (47 times as fast as speech) | 8.9 s (45 times as fast as speech) | 3.5 s (112 times as fast as speech) |
-| Loading the model for Dutch | 0.21 s | 0.08 s | 0.08 s |
-| English, 5.9 minutes | 3.2 s (112 times as fast as speech) | 3.2 s (112 times as fast as speech) | 1.4 s (248 times as fast as speech) |
-| Loading the model for English | 0.17 s | 0.07 s | 0.06 s |
+| Dutch, 6.6 minutes | 4.5 s (89 times as fast as speech) | 8.8 s (45 times as fast as speech) | 3.5 s (115 times as fast as speech) |
+| Loading the model for Dutch | 0.19 s | 0.07 s | 0.07 s |
+| English, 5.9 minutes | 1.9 s (188 times as fast as speech) | 3.2 s (113 times as fast as speech) | 1.4 s (253 times as fast as speech) |
+| Loading the model for English | 0.15 s | 0.06 s | 0.06 s |

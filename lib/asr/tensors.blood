@@ -6,7 +6,7 @@ pub struct Bad { why: str }
 
 /// Reads numbers and texts one after another, and never past the end.
 @derive(Copy)
-struct Cursor { at: u64 = 0 }
+struct Cursor { at: u64 = 0, floats: bool = false }
 
 fn short() -> Bad { Bad { why: "model file: truncated" } }
 
@@ -54,6 +54,8 @@ pub struct Tensors {
     texts: Map<str, str>
     places: Map<str, Place>
     pieces: Vec<str>
+    /// Calculate with 32-bit floats, and not with the codes of the file.
+    floats: bool
 }
 
 /// A tensor as f32 values, row by row.
@@ -66,7 +68,7 @@ fn Tensor.cols(t: Tensor) -> u64 {
     n
 }
 
-fn Tensors.parse(move bytes: Vec<u8>) -> Tensors fails { Bad } {
+fn Tensors.parse(move bytes: Vec<u8>, floats: bool) -> Tensors fails { Bad } {
     let settings: Map<str, i64> = Map.new()
     let texts: Map<str, str> = Map.new()
     let places: Map<str, Place> = Map.new()
@@ -120,7 +122,7 @@ fn Tensors.parse(move bytes: Vec<u8>) -> Tensors fails { Bad } {
         }
         for _ in 0..c.word(b)? { pieces.push(c.text(b)?) }
     }
-    Tensors { bytes: move bytes, settings: move settings, texts: move texts, places: move places, pieces: move pieces }
+    Tensors { bytes: move bytes, settings: move settings, texts: move texts, places: move places, pieces: move pieces, floats }
 }
 
 fn Tensors.has(t: Tensors, name: str) -> bool { t.places.contains(name) }
@@ -171,7 +173,7 @@ fn Tensors.linear(t: Tensors, name: str, bias: bool, n: u64, k: u64) -> Linear f
     if n != 0 && n != rows { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
     let b: Vec<f32> = if bias { t.vec("$name.bias", rows)? } else { [] }
     let .Some(p) = t.places.get_view("$name.weight") else { fail short() }
-    if p.bits == 0 || p.row != k || p.group % 16 != 0 { return Linear.new(t.get("$name.weight")?.v, rows, k, move b) }
+    if t.floats || p.bits == 0 || p.row != k || p.group % 16 != 0 { return Linear.new(t.get("$name.weight")?.v, rows, k, move b) }
     Linear { n: rows, k, w: .Coded { w: t.coded(p, upto(rows), k) { q => q } }, b: move b }
 }
 
@@ -214,7 +216,7 @@ fn Place.scale(p: Place, b: [u8], r: u64, group: u64) -> f32 {
 fn Tensors.linear_from(t: Tensors, name: str, n: u64, k: u64, fine: bool, from: u64 -> u64) -> Linear fails { Bad } {
     if t.rows("$name.weight", k)? != n { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
     let .Some(place) = t.places.get_view("$name.weight") else { fail short() }
-    if place.row == k && place.group == k && k % 16 == 0 && (place.bits == 8 || (place.bits == 4 && !fine)) {
+    if !t.floats && place.row == k && place.group == k && k % 16 == 0 && (place.bits == 8 || (place.bits == 4 && !fine)) {
         let q = t.coded(place, upto(n), k, from)
         return Linear { n, k, w: if fine { .Fine { w: move q } } else { .Coded { w: move q } }, b: t.vec("$name.bias", n)? }
     }

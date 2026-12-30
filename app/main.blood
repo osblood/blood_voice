@@ -5,7 +5,7 @@ namespace hvoice
 const SCENES: [str; 5] = ["empty", "asking", "listening", "written", "problem"]
 
 /// What the command line asks of a file.
-struct Asked { path: str, wish: Wish, beam: u64 = asr.BEAM, paragraphs: bool = false, as_tinyasr: bool = false }
+struct Asked { path: str, wish: Wish, beam: u64 = asr.BEAM, paragraphs: bool = false, as_tinyasr: bool = false, floats: bool = false }
 
 /// The words of a file, a line for each, with their times. Or its text, in paragraphs.
 fn print_words(a: Asked) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
@@ -15,7 +15,7 @@ fn print_words(a: Asked) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.s
     if a.wish.detect {
         let all: Vec<str> = []
         for (code, _) in LANGS { all.push(code.clone()) }
-        let l = load_detector(dir)?
+        let l = load_detector(dir, a.floats)?
         let t0 = std.perf.now_ns()
         if l.detect(sound[0..std.num.min(sound.len(), 60 * asr.RATE)], all) is .Some(g) {
             if g.sure > SURE { lang = g.lang.clone() }
@@ -23,7 +23,7 @@ fn print_words(a: Asked) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.s
         }
     }
     let t0 = std.perf.now_ns()
-    let m = load_models(dir, lang)?
+    let m = load_models(dir, lang, a.floats)?
     let t1 = std.perf.now_ns()
     let t = asr.Transcription.new(m, lang, a.beam)?
     t.expect(m, a.wish.names)
@@ -71,8 +71,8 @@ fn print_text(path: str, lang: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys
 }
 
 /// The language of each file, and how sure that is.
-fn print_langs(langs: Vec<str>, paths: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
-    let l = load_detector(models_dir())?
+fn print_langs(langs: Vec<str>, paths: Vec<str>, floats: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let l = load_detector(models_dir(), floats)?
     for p in paths {
         let sound = load_sound(p)?
         if l.detect(sound[0..std.num.min(sound.len(), 60 * asr.RATE)], langs) is .Some(g) {
@@ -146,7 +146,7 @@ pub fn main() -> u8 {
                 if past { paths.push(args[i].clone()) }
                 if i > 0 && args[i - 1] == "--which" { past = true }
             }
-            try { print_langs(std.text.split(langs, ","), paths)? } catch {
+            try { print_langs(std.text.split(langs, ","), paths, args.contains("--floats"))? } catch {
                 asr.Bad { why } => {
                     std.sys.Stdio.eprintln(why)
                     return 1
@@ -163,7 +163,7 @@ pub fn main() -> u8 {
                 }
                 let beam = if after(args, "--beam") is .Some(b) { std.text.parse_u64(b)? } else { asr.BEAM }
                 let wish = Wish { lang: after(args, "--lang") ?? "en", names: names_in(after(args, "--names") ?? ""), detect: args.contains("--detect") }
-                print_words(Asked { path: path.clone(), wish, beam, paragraphs: args.contains("--paragraphs"), as_tinyasr: args.contains("--as-tinyasr") })?
+                print_words(Asked { path: path.clone(), wish, beam, paragraphs: args.contains("--paragraphs"), as_tinyasr: args.contains("--as-tinyasr"), floats: args.contains("--floats") })?
             } catch {
                 std.Malformed | std.Overflow => {
                     std.sys.Stdio.eprintln("--beam needs a number, such as 4")

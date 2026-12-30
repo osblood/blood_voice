@@ -18,6 +18,7 @@ The words go to the output, and the times it took to the error output.
 | `--paragraphs` | the text in paragraphs, in place of the words |
 | `--beam N` | how many texts it keeps while it searches: 4. With 1 it is a little faster, and names do not count |
 | `--live` | what the window would show while someone speaks the file |
+| `--floats` | calculates with 32-bit floats and not with 8 bits. Slower, and not better: it is for `make compare` |
 | `--as-tinyasr` | exactly what tinyasr does: without the safety net below |
 
 # Without a recording

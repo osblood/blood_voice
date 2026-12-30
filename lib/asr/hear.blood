@@ -24,10 +24,10 @@ pub struct Models { model: Model, vad: Vad, bank: Bank }
 /// A word and when it was said (s).
 pub struct Word { text: str, start: f64, end: f64 }
 
-/// From the bytes of both files, packed with gzip or not.
-pub fn Models.parse(move model: Vec<u8>, move vad: Vec<u8>) -> Models fails { Bad } {
+/// From the bytes of both files, packed with gzip or not. `floats`: calculate with 32-bit floats, which is slower.
+pub fn Models.parse(move model: Vec<u8>, move vad: Vec<u8>, floats: bool = false) -> Models fails { Bad } {
     let v = unpacked(move vad)?
-    Models { model: Model.parse(unpacked(move model)?)?, vad: Vad.parse(v)?, bank: Bank.new() }
+    Models { model: Model.parse(unpacked(move model)?, floats)?, vad: Vad.parse(v)?, bank: Bank.new() }
 }
 
 fn unpacked(move b: Vec<u8>) -> Vec<u8> fails { Bad } {

@@ -143,3 +143,86 @@ test "speech without words is seen, and silence is not speech" {
     // Words up to 2 s, and then none.
     assert t.hole([at(10), at(50)], 0, 300) == (150, 50)
 }
+
+/// A product of 8 or 16 bits, against the same sum written out: rounded to codes for each row and group.
+fn coded_wrong(m: u64, n: u64, k: u64, g: u64, fine: bool, bias: bool) -> u64 needs { std.tasks.Tasks } {
+    let a: Vec<f32> = []
+    for i in 0..m * k { a.push(((i * 7919 + i / k * 31) % 2003).to_f32() / 1001.0 - 1.0) }
+    // The second row is silence: nothing to divide by.
+    if m > 1 { for p in 0..k { a[k + p] = 0.0 } }
+    let w = Quant.room(n, k, g)
+    let code: Vec<f32> = []
+    for j in 0..n {
+        for p in 0..k {
+            let v = ((j * 37 + p * 101 + j * p) % 255).to_i64() - 127
+            code.push(v.to_f32())
+            w.w[w.place(j, p)] = (v & 255).to_u8()
+        }
+        for c in 0..k / g { w.s[w.scale_place(j, c)] = (1 + (j + c) % 5).to_f32() / 1000.0 }
+    }
+    let b: Vec<f32> = []
+    if bias { for j in 0..n { b.push(j.to_f32() / 7.0) } }
+    let y = if fine { w.times_fine(a, m, b) } else { w.times(a, m, b) }
+    let here = Vec.filled<f32>(m * n, 0.0)
+    if fine { w.here_fine(a, b, mut here.slice_mut(0, m * n)) } else { w.here(a, b, mut here.slice_mut(0, m * n)) }
+    let wrong: u64 = 0
+    let most: f32 = if fine { 32512.0 } else { 127.0 }
+    for r in 0..m {
+        for j in 0..n {
+            let want: f32 = if bias { b[j] } else { 0.0 }
+            for c in 0..k / g {
+                let top: f32 = 0.0
+                for p in c * g..(c + 1) * g { top = std.f32.max(top, std.f32.abs(a[r * k + p])) }
+                if top == 0.0 { continue }
+                let sum: f32 = 0.0
+                for p in c * g..(c + 1) * g { sum += std.f32.round(a[r * k + p] * most / top) * code[j * k + p] }
+                want += sum * (top / most) * w.s[w.scale_place(j, c)]
+            }
+            if !near(want, y[r * n + j], 2.0e-3) { wrong += 1 }
+            if y[r * n + j] != here[r * n + j] { wrong += 1 }
+        }
+    }
+    wrong
+}
+
+test "the product of 8 bits is the sum of the rounded numbers, for all shapes" {
+    provide { std.tasks.PoolTasks } {
+        for (m, n, k, g) in [(1u64, 1u64, 16u64, 16u64), (2, 16, 64, 64), (3, 17, 128, 64), (4, 48, 96, 32), (7, 33, 192, 64), (65, 40, 256, 64), (1, 3616, 512, 512), (200, 130, 128, 64)] {
+            assert coded_wrong(m, n, k, g, false, true) == 0
+            assert coded_wrong(m, n, k, g, false, false) == 0
+        }
+    }
+}
+
+test "and so is the product of 16 bits" {
+    provide { std.tasks.PoolTasks } {
+        for (m, n, k, g) in [(1u64, 1u64, 16u64, 16u64), (2, 17, 128, 128), (5, 33, 64, 64), (4, 3616, 512, 512), (70, 40, 256, 256)] {
+            assert coded_wrong(m, n, k, g, true, true) == 0
+        }
+    }
+}
+
+test "attention of 8 bits is close to the exact one" {
+    provide { std.tasks.PoolTasks } {
+        // Below 128 moments it is exact; 130 and 200 are not whole groups of 64.
+        for (t, dh) in [(20u64, 32u64), (127, 16), (128, 32), (130, 12), (130, 16), (200, 64)] {
+            let x: Vec<f32> = []
+            for i in 0..t * 3 * dh { x.push(((i * 7919) % 2003).to_f32() / 1001.0 - 1.0) }
+            let q = Vec.with_capacity<f32>(t * dh)
+            for i in 0..t { q.append_copy(x.slice(i * 3 * dh, i * 3 * dh + dh)) }
+            let s = scores(true, q, t, x, dh, 3 * dh, dh)
+            let exact = product(q, t, Packed.rows(x, t, dh, 3 * dh, dh), [])
+            assert s.len() == t * t
+            let far: f32 = 0.0
+            for i in 0..t * t { far = std.f32.max(far, std.f32.abs(s[i] - exact[i])) }
+            assert far < 0.01 * dh.to_f32()
+            for i in 0..t { softmax(mut s.slice_mut(i * t, (i + 1) * t)) }
+            let v = weighed(true, s, t, x, dh, 3 * dh, 2 * dh)
+            let real = product(s, t, Packed.cols(x, t, dh, 3 * dh, 2 * dh), [])
+            assert v.len() == t * dh
+            far = 0.0
+            for i in 0..t * dh { far = std.f32.max(far, std.f32.abs(v[i] - real[i])) }
+            assert far < 0.02
+        }
+    }
+}

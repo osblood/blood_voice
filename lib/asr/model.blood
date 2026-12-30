@@ -48,8 +48,8 @@ pub struct Model {
     vad_off: f32
 }
 
-fn Model.parse(move bytes: Vec<u8>) -> Model fails { Bad } {
-    let t = Tensors.parse(move bytes)?
+fn Model.parse(move bytes: Vec<u8>, floats: bool = false) -> Model fails { Bad } {
+    let t = Tensors.parse(move bytes, floats)?
     if t.has("decoder.lstm.weight_ih_l0") { fail Bad { why: "a tinyasr model with an LSTM is not ported yet" } }
     let zap = (t.texts.lookup("arch") ?? "") == "zapformer" || (t.settings.lookup("arch") ?? 0) == 1
     let ears: Ears = if zap { .Zap { e: Zapformer.load(t)? } } else { .Zip { e: Encoder.load(t)? } }
