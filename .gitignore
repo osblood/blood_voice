@@ -1,0 +1,19 @@
+target/
+.blood/
+.hero/
+.lab-build.lock
+__pycache__/
+.DS_Store
+*.log
+
+# The models: `make models` brings them to ~/hero/var/voice
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+
+# The shared libraries: `make libs` brings them from ../blood_lib.
+/lib/*
+# Our own: lib.own names them.
+!/lib/asr/
+!/lib/mic/

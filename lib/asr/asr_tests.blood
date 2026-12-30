@@ -1,0 +1,78 @@
+namespace asr
+
+fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "exp and ln are close to the real ones" {
+    for i in 0..400u64 {
+        let x = i.to_f32() / 10.0 - 20.0
+        assert near(exp(x) / std.f32.exp(x), 1.0, 1.0e-4)
+        assert near(ln(std.f32.exp(x)), x, 1.0e-4)
+    }
+}
+
+test "the packed product is the plain one, for all shapes" {
+    for (m, n, k) in [(1u64, 1u64, 1u64), (4, 16, 3), (5, 17, 7), (67, 33, 5)] {
+        let a: Vec<f32> = []
+        for i in 0..m * k { a.push((i * 7 % 11).to_f32() - 5.0) }
+        let w: Vec<f32> = []
+        for i in 0..n * k { w.push((i * 5 % 13).to_f32() - 6.0) }
+        let b: Vec<f32> = []
+        for i in 0..n { b.push(i.to_f32()) }
+        let y = Linear.new(w, n, k, b.clone()).apply(a, m)
+        let wrong: u64 = 0
+        for i in 0..m {
+            for j in 0..n {
+                let s = b[j]
+                for p in 0..k { s += a[i * k + p] * w[j * k + p] }
+                if !near(s, y[i * n + j], 1.0e-3) { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "a tone is loudest in the band of its height" {
+    let x: Vec<f32> = []
+    for i in 0..16000u64 { x.push((std.f64.sin(i.to_f64() * 2.0 * 3.141592653589793 * 1000.0 / 16000.0) * 0.5).to_f32()) }
+    let f = Bank.new().frames(x)
+    assert f.len() == 100 * BINS
+    let step = (mel(7600.0) - mel(20.0)) / 81.0
+    let want = std.f64.round((mel(1000.0) - mel(20.0)) / step - 1.0).to_u64()
+    assert largest(f[50 * BINS..51 * BINS], 0) == want
+}
+
+fn plain() -> Lang { Lang { code: "en", stop: ".", own: "", ends: "", trim: "", quotes: "" } }
+
+fn quoted(s: str) -> str {
+    let ws: Vec<W> = []
+    for p in s.split(" ") { ws.push(W { w: p.clone(), t: 0.0, te: 0.0, tw: 0.0 }) }
+    let out = ""
+    for w in pair_quotes(ws) {
+        if out != "" { out.push(" ") }
+        out.push(w.w)
+    }
+    out
+}
+
+test "quotes come in pairs, in the right direction" {
+    assert quoted("Проект «Кто сверху") == "Проект Кто сверху"
+    assert quoted("Фильм Одиссея» собрал") == "Фильм Одиссея собрал"
+    assert quoted("фильм »Одиссея« собрал") == "фильм «Одиссея» собрал"
+    assert quoted("«Да», сказал он") == "«Да», сказал он"
+    assert quoted("сказал « да") == "сказал да"
+}
+
+test "ends of sentences and capitals" {
+    assert cap("20th") == "20th"
+    assert cap("«één»") == "«Één»"
+    assert plain().ends_with_mark("конец.»") && plain().ends_with_mark("da?") && !plain().ends_with_mark("so,")
+    assert plain().close("weather,", true) == "weather."
+    assert plain().close("weather.", false) == "weather..."
+}
+
+test "what is not a model is refused, not trusted" {
+    let why = ""
+    let bad: Vec<u8> = b"TZF3 and then nothing that makes sense"
+    try { let _ = Model.parse(move bad)? } catch { Bad { why: w } => why = w.clone() }
+    assert why.contains("model file")
+}

@@ -1,0 +1,129 @@
+/// `hvoice`: speech to text, in a window. With `--file SOUND.wav --lang nl` it prints the words of a file,
+/// and with `--live` too, what the window would show while someone speaks it.
+namespace hvoice
+
+const SCENES: [str; 4] = ["empty", "listening", "written", "problem"]
+
+/// The words of a file, a line for each, with their times.
+fn print_words(path: str, lang: str, beam: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let t0 = std.perf.now_ns()
+    let m = load_models(models_dir(), lang)?
+    let t1 = std.perf.now_ns()
+    let sound = load_sound(path)?
+    let t = asr.Transcription.new(m, lang, beam)?
+    t.push(sound)
+    t.finish()
+    while t.next(m) is .Some(ws) { for w in ws { print_line("${two(w.start)} ${two(w.end)} ${w.text}")? } }
+    std.sys.Stdio.eprintln("load ${(t1 - t0) / 1_000_000} ms, sound ${sound.len() * 1000 / asr.RATE} ms, words ${since(t1) / 1_000_000} ms")
+}
+
+/// A file as if someone speaks it now: what the window shows, each 0.3 s. `>` before what is finished.
+fn print_live(path: str, lang: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let m = load_models(models_dir(), lang)?
+    let sound = load_sound(path)?
+    let t = asr.Transcription.new(m, lang)?
+    t.live(m)
+    let step = asr.RATE * 3 / 10
+    let at: u64 = 0
+    while at < sound.len() {
+        let end = std.num.min(at + step, sound.len())
+        t.push(sound.slice(at, end))
+        while t.next(m) is .Some(ws) { print_line("> ${text_of(ws)}")? }
+        let soon = t.preview(m)
+        if soon != "" { print_line("${two(end.to_f64() / asr.RATE.to_f64())} $soon")? }
+        at = end
+    }
+    t.finish()
+    while t.next(m) is .Some(ws) { print_line("> ${text_of(ws)}")? }
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } fails { asr.Bad } {
+    std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => fail asr.Bad { why: "Cannot write the words out" } }
+}
+
+/// With two decimals.
+fn two(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let r = n % 100
+    if r < 10 { "${n / 100}.0$r" } else { "${n / 100}.$r" }
+}
+
+/// What stands after `name` on the command line.
+fn after(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+fn wants_capture(args: Vec<str>) -> bool {
+    for a in args { for w in ["--list-scenes", "--scene", "--snap", "--strip", "--out", "--video", "--trace"] { if a == w { return true } } }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, mic.Queue } {
+        let args = std.os.args()
+        if wants_capture(args) {
+            return poraui.capture.command<Model, Msg>("Blood Voice", poraui.capture.Size { width: 760, height: 620 }, SCENES) { o => scene(o.scene) }
+        }
+        if after(args, "--file") is .Some(path) {
+            let live = false
+            for a in args { if a == "--live" { live = true } }
+            try {
+                if live {
+                    print_live(path, after(args, "--lang") ?? "en")?
+                    return 0
+                }
+                let beam = if after(args, "--beam") is .Some(b) { std.text.parse_u64(b)? } else { asr.BEAM }
+                print_words(path, after(args, "--lang") ?? "en", beam)?
+            } catch {
+                std.Malformed | std.Overflow => {
+                    std.sys.Stdio.eprintln("--beam needs a number, such as 4")
+                    return 1
+                }
+                asr.Bad { why } => {
+                    std.sys.Stdio.eprintln(why)
+                    return 1
+                }
+            }
+            return 0
+        }
+        if command_line.standard(command_line.About { name: "hvoice", version: "0.1.0", line: "Speech to text", serves: false, window: true }, args) is .Some(code) { return code }
+        // Before the first task: one that was made earlier is ended by these signals, and all with it.
+        let watch = rpcbin.stop_signals() catch { e => {
+            std.sys.Stdio.eprintln("signals: ${e.kind}")
+            return 1
+        } }
+        defer { std.sys.Signals.close(move watch) ?? () }
+        let dir = models_dir()
+        let orders = std.sync.Channel.unbounded<Order>()
+        let news = std.sync.Channel.unbounded<News>()
+        let s = Model.new()
+        s.lang = saved_lang(dir)
+        let saved = s.lang
+        let code: u8 = 0
+        scope {
+            let worker = fork { work(dir, orders, news) }
+            code = ui_debug.run_with_window(
+                "Blood Voice", 760.0, 620.0, ui.tokens.Theme.Dark, watch, mut s, { s, mut v => ui.App.draw(s, mut v) },
+                { mut s, move msg, move cmds => { ui.App.on(mut s, msg, mut cmds); cmds } },
+                { mut s, move _news =>
+                    for o in move std.mem.take(mut s.orders) { let _ = orders.send(move o) }
+                    if s.lang != saved {
+                        saved = s.lang
+                        save_lang(dir, s.code())
+                    }
+                    let changed = false
+                    while news.try_recv() is .Ok(n) {
+                        changed = true
+                        s.hear(move n)
+                    }
+                    ui_debug.Turn { changed, wish: ui_debug.Wish { copy: s.copy.take() } }
+                })
+            orders.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        code
+    }
+}

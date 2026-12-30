@@ -1,0 +1,331 @@
+/// From sound to words. Give it 16 kHz sound in pieces of any size with `push`, end with `finish`, and take what is ready
+/// with `next`: a sentence, or part of a long one. It cuts at pauses, and keeps only the last seconds of the sound.
+namespace asr
+
+/// Samples in a frame of 40 ms.
+const FR: u64 = 640
+/// Frames in a second.
+const FPS: u64 = 25
+/// Frames of silence that end a sentence.
+const LONG: u64 = 75
+/// The longest piece, in frames: 20 s.
+const CAP: u64 = 500
+/// Frames of a pause after which it asks whether the speaker has finished.
+const PAUSE: u64 = 6
+/// Silence after a piece, in samples.
+const TAIL: u64 = 12800
+
+/// Texts it keeps while it searches. More is slower, and a little better.
+pub const BEAM: u64 = 4
+
+/// The model of speech, the one that hears whether there is speech, and the filterbank. Share it between recordings.
+pub struct Models { model: Model, vad: Vad, bank: Bank }
+
+/// A word and when it was said (s).
+pub struct Word { text: str, start: f64, end: f64 }
+
+/// From the bytes of both files, packed with gzip or not.
+pub fn Models.parse(move model: Vec<u8>, move vad: Vec<u8>) -> Models fails { Bad } {
+    let v = unpacked(move vad)?
+    Models { model: Model.parse(unpacked(move model)?)?, vad: Vad.parse(v)?, bank: Bank.new() }
+}
+
+fn unpacked(move b: Vec<u8>) -> Vec<u8> fails { Bad } {
+    if b.len() < 2 || b[0] != 0x1f || b[1] != 0x8b { return b }
+    std.compress.gzip.decompress(b, 1u64 << 30) catch { _ => fail Bad { why: "model file: damaged gzip" } }
+}
+
+/// The codes of the languages it knows, such as "en".
+pub fn Models.langs(m: Models) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in m.model.langs { out.push(l.code.clone()) }
+    out
+}
+
+pub struct Transcription {
+    lang: u64
+    beam: u64
+    sound: Vec<f32> = []
+    flags: Vec<bool> = []
+    base: u64 = 0
+    ended: bool = false
+    heard: Heard
+    speaking: bool = false
+    listened: u64 = 0
+    from: u64 = 0
+    context: u64 = 0
+    asked: u64 = 0
+    new_sentence: bool = true
+    last_end: f64 = 0.0
+    /// Frames of silence that end a sentence.
+    pause: u64 = LONG
+    /// The words of the last `preview`.
+    last_look: Vec<str> = []
+}
+
+/// A sound in language `lang`, one of `langs`.
+pub fn Transcription.new(m: Models, lang: str, beam: u64 = BEAM) -> Transcription fails { Bad } {
+    for i in 0..m.model.langs.len() {
+        if m.model.langs[i].code == lang { return Transcription { lang: i, beam: std.num.max(beam, 1), heard: Heard.new() } }
+    }
+    fail Bad { why: "this model does not know the language $lang" }
+}
+
+pub fn Transcription.push(mut t: Transcription, sound: [f32]) {
+    if !t.ended { for x in sound { t.sound.push(x) } }
+}
+
+/// No more sound comes.
+pub fn Transcription.finish(mut t: Transcription) {
+    t.ended = true
+    while t.sound.len() % FR != 0 { t.sound.push(0.0) }
+}
+
+/// For someone who speaks now: without a model that hears whether a sentence is over, 1.2 s of silence ends it.
+pub fn Transcription.live(mut t: Transcription, m: Models) { if m.model.head is .None { t.pause = 30 } }
+
+/// The letters and digits of a word: what is the same whatever the punctuation.
+fn bare(w: str) -> str {
+    let out = ""
+    for (_, c) in std.text.char_indices(w) { if !has_char(".,?!:;", c) { out.push_char(c) } }
+    out.lower()
+}
+
+/// What was said after the words of `next`, as far as it can be heard now. It may still change.
+/// Only words on which this look and the one before agree: of half a word a model makes anything, and often English.
+pub fn Transcription.preview(mut t: Transcription, m: Models) -> str {
+    let start = t.from
+    if t.speech_from(m, start) is .None { return "" }
+    let n = t.frames()
+    t.listen_to(m, n)
+    let p = t.piece(std.num.max(if start > t.context { start - t.context } else { 0 }, t.base), n)
+    let .Some(e) = m.model.listen(m.bank, p.sound, t.lang) else { return "" }
+    let tokens = m.model.search(e, t.lang, t.beam)
+    for i in 0..tokens.len() { tokens[i].frame = p.at[std.num.min(tokens[i].frame, p.at.len() - 1)] }
+    let words: Vec<str> = []
+    for w in words_of(m.model.pieces, tokens) { if w.t >= start.to_f64() * 0.04 - 0.02 { words.push(w.w.clone()) } }
+    let out = ""
+    for i in 0..words.len() {
+        if i >= t.last_look.len() || bare(t.last_look[i]) != bare(words[i]) { break }
+        if out != "" { out.push(" ") }
+        out.push(if out == "" && t.new_sentence { cap(words[i]) } else { words[i].clone() })
+    }
+    t.last_look = move words
+    out
+}
+
+/// How far it is (s): what comes before has been given out.
+pub fn Transcription.position(t: Transcription) -> f64 { t.from.to_f64() * 0.04 }
+
+/// Is there speech at the moment?
+pub fn Transcription.is_speaking(t: Transcription) -> bool { t.speaking }
+
+fn Transcription.frames(t: Transcription) -> u64 { t.base + t.sound.len() / FR }
+
+fn Transcription.speech_at(t: Transcription, f: u64) -> bool { f >= t.base && f - t.base < t.flags.len() && t.flags[f - t.base] }
+
+/// Listens for speech up to frame `to`. It starts above one level and stops below a lower one.
+fn Transcription.listen_to(mut t: Transcription, m: Models, to: u64) {
+    let end = std.num.min(to, t.frames())
+    let f = t.base + t.flags.len()
+    while f < end {
+        while t.listened + CHUNK <= (f + 1) * FR {
+            let at = t.listened - t.base * FR
+            let x = t.sound.slice(at, at + CHUNK)
+            let p = m.vad.chunk(mut t.heard, x)
+            t.speaking = p > m.model.vad_on || (t.speaking && p > m.model.vad_off)
+            t.listened += CHUNK
+        }
+        let now = t.speaking
+        t.flags.push(now)
+        f += 1
+    }
+}
+
+fn Transcription.speech_from(mut t: Transcription, m: Models, start: u64) -> Option<u64> {
+    let n = t.frames()
+    let i = start
+    while i < n {
+        t.listen_to(m, i + 250)
+        let end = t.base + t.flags.len()
+        while i < end {
+            if t.speech_at(i) { return .Some(i) }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Forgets the sound that no later piece can ask for.
+fn Transcription.forget(mut t: Transcription) {
+    let back = std.num.max(t.context, 4 * FPS)
+    let keep = std.num.min(if t.from > back { t.from - back } else { 0 }, t.listened / FR)
+    if keep <= t.base { return }
+    let gone = std.num.min(keep - t.base, t.flags.len())
+    t.sound = t.sound.slice(gone * FR, t.sound.len())
+    t.flags = t.flags.slice(gone, t.flags.len())
+    t.base += gone
+}
+
+/// Sound without its long silences, and with some at the end. `at`: for each frame, which one it was.
+struct Piece { sound: Vec<f32>, at: Vec<u64> }
+
+fn Transcription.piece(t: Transcription, a: u64, b: u64) -> Piece {
+    let n = b - a
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    let lead = true
+    while i < n {
+        if t.speech_at(a + i) {
+            at.push(a + i)
+            lead = false
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !t.speech_at(a + j) { j += 1 }
+        for k in i..j {
+            // Of silence before the speech the last second, and of a pause inside it the 0.8 s at both sides.
+            let ok = if lead { j - k <= 25 } else { j - i <= 40 || k - i < 20 || j - k <= 20 }
+            if ok || (j == n && k - i < 20) { at.push(a + k) }
+        }
+        i = j
+    }
+    let sound = Vec.with_capacity<f32>(at.len() * FR + TAIL)
+    for f in at { for x in t.samples(f, f + 1) { sound.push(x) } }
+    for _ in 0..TAIL { sound.push(0.0) }
+    Piece { sound: move sound, at: move at }
+}
+
+fn Transcription.samples(t: Transcription, a: u64, b: u64) -> [f32] {
+    let s: [f32] = t.sound
+    s[(a - t.base) * FR..(b - t.base) * FR]
+}
+
+/// Has the speaker finished, at the end of this sound?
+fn Models.finished(m: Models, sound: [f32], lang: u64) -> bool {
+    let .Some(e) = m.model.listen(m.bank, sound, lang) else { return false }
+    (m.model.finished(e, lang) ?? 0.0) > 0.5
+}
+
+/// The next words, or None: then it needs more sound, or, after `finish`, there are no more.
+pub fn Transcription.next(mut t: Transcription, m: Models) -> Option<Vec<Word>> {
+    let has_head = m.model.head is .Some(_)
+    let lang = m.model.langs[t.lang].clone()
+    while true {
+        let n = t.frames()
+        let .Some(first) = t.speech_from(m, t.from) else {
+            if !t.ended && t.context == 0 {
+                t.from = n
+                t.asked = 0
+                t.forget()
+            }
+            return .None
+        }
+        let limit = first + CAP
+        t.listen_to(m, limit + PAUSE + FPS)
+        let b = first
+        let quiet: u64 = 0
+        let finished = false
+        // What the head has listened to is also what the words come from.
+        let known: Option<Meaning> = .None
+        let known_at: Vec<u64> = []
+        let known_end: f64 = 0.0
+        while b < n && b < limit && quiet < t.pause && !finished {
+            quiet = if t.speech_at(b) { 0 } else { quiet + 1 }
+            b += 1
+            if quiet != PAUSE || !has_head { continue }
+            if !t.ended && b + PAUSE + FPS > n { return .None }
+            let still = true
+            for f in b..std.num.min(b + PAUSE, n) { if t.speech_at(f) { still = false } }
+            if b <= t.asked || !still { continue }
+            t.asked = b
+            if t.context == 0 {
+                let p = t.piece(t.from, b)
+                let e = m.model.listen(m.bank, p.sound[0..p.at.len() * FR], t.lang)
+                if e is .Some(got) {
+                    if (m.model.finished(got, t.lang) ?? 0.0) > 0.5 {
+                        finished = true
+                        known = .Some(got.clone())
+                        known_at = p.at.clone()
+                        known_end = b.to_f64() * 0.04
+                    }
+                }
+            } else {
+                let start = std.num.max(t.from, if b > 750 { b - 750 } else { 0 })
+                finished = m.finished(t.samples(start, b), t.lang)
+            }
+            if finished { b = std.num.min(b + PAUSE, n) }
+        }
+        let end = finished || quiet >= t.pause
+        if !t.ended && ((!end && b < limit) || b + FPS > n) { return .None }
+        let full = !end && b >= limit && (b < n || !t.ended)
+        let last = !end && t.ended && b >= n
+        let tokens: Vec<Token> = []
+        if known is .Some(e) { tokens = m.model.search(e, t.lang, t.beam) } else {
+            let p = t.piece(std.num.max(if t.from > t.context { t.from - t.context } else { 0 }, t.base), b)
+            known_at = p.at.clone()
+            if m.model.listen(m.bank, p.sound, t.lang) is .Some(e) { tokens = m.model.search(e, t.lang, t.beam) }
+        }
+        for i in 0..tokens.len() { tokens[i].frame = known_at[std.num.min(tokens[i].frame, known_at.len() - 1)] }
+        // The words of the sound before this piece have been given out already.
+        let ws: Vec<W> = []
+        for w in words_of(m.model.pieces, tokens) { if w.t >= t.from.to_f64() * 0.04 - 0.02 { ws.push(w.clone()) } }
+        let c = ws.len()
+        if c > 0 && known_end > 0.0 { ws[c - 1].heard_until(known_end) }
+        let keep = c
+        let next = b
+        let context: u64 = 0
+        if !full || c < 2 {
+            if c > 0 && end && !lang.ends_with_mark(ws[c - 1].w) { ws[c - 1].w = "${lang.trimmed(ws[c - 1].w)}${lang.stop}" }
+            if c > 0 && last && has_head && lang.open(ws[c - 1].w) {
+                let start = std.num.max(t.from, if b > 750 { b - 750 } else { 0 })
+                let turn = t.samples(start, b).to_vec()
+                for _ in 0..(PAUSE - std.num.min(quiet, PAUSE)) * FR { turn.push(0.0) }
+                ws[c - 1].w = lang.close(ws[c - 1].w, m.finished(turn, t.lang))
+            }
+        } else {
+            // Cut at 20 s: keep whole sentences, else up to the longest pause. The rest comes again with the next piece.
+            let at: Option<u64> = .None
+            for j in 0..c - 1 { if lang.ends_with_mark(ws[j].w) { at = .Some(j) } }
+            context = if at is .Some(_) { FPS } else { 4 * FPS }
+            let j = at ?? longest_pause(ws)
+            keep = j + 1
+            next = ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5).to_u64()
+        }
+        next = std.num.max(next, t.from + 1)
+        ws.truncate(keep)
+        let out: Vec<Word> = []
+        if ws.len() > 0 {
+            let ended = lang.ends_with_mark(ws[ws.len() - 1].w)
+            if t.new_sentence { ws[0].w = cap(ws[0].w) }
+            t.new_sentence = ended
+            let paired = pair_quotes(ws)
+            let times = spans(paired, t.last_end, t.flags, t.base)
+            for i in 0..paired.len() {
+                let (start, stop) = times[i]
+                out.push(Word { text: lang.show(paired[i].w), start, end: stop })
+                t.last_end = stop
+            }
+        }
+        t.from = next
+        t.context = context
+        t.asked = 0
+        t.forget()
+        if out.len() > 0 { return .Some(out) }
+    }
+    .None
+}
+
+/// The word before the longest pause.
+fn longest_pause(ws: Vec<W>) -> u64 {
+    let best = ws.len() - 2
+    let gap: f64 = 0.0
+    for j in 0..ws.len() - 1 {
+        if ws[j + 1].t - ws[j].te > gap {
+            gap = ws[j + 1].t - ws[j].te
+            best = j
+        }
+    }
+    best
+}

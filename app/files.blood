@@ -1,0 +1,58 @@
+/// The models and the sound, from files.
+namespace hvoice
+
+/// The model for a language. Each has several.
+fn model_of(lang: str) -> str {
+    match lang {
+        "nl" | "sv" | "da" | "is" | "af" => "nl-sv-no-da-is-af.tzf.gz"
+        _ => "en-es-it-pt.tzf.gz"
+    }
+}
+
+const VAD: str = "silero_vad.onnx.gz"
+
+/// Where `make models` puts the models.
+fn models_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/hero/var/voice" }
+
+/// The language of the last time, for the next one.
+fn save_lang(dir: str, lang: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.write_atomic("$dir/language", std.bytes.of_str(lang)) catch { e => std.sys.Stdio.eprintln("cannot remember the language: ${e.kind}") }
+}
+
+/// Its place in `LANGS`: the first, when there is none yet.
+fn saved_lang(dir: str) -> u64 needs { std.sys.Fs } {
+    let .Some(b) = (try std.sys.Fs.read("$dir/language")).ok() else { return 0 }
+    for i in 0..LANGS.len() { if std.bytes.of_str(LANGS[i].0) == b { return i } }
+    0
+}
+
+fn load_models(dir: str, lang: str) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } {
+    let model = std.sys.Fs.read("$dir/${model_of(lang)}") catch { _ => fail asr.Bad { why: "No ${model_of(lang)} in $dir. Run `make models` in blood_voice." } }
+    let vad = std.sys.Fs.read("$dir/$VAD") catch { _ => fail asr.Bad { why: "No $VAD in $dir. Run `make models` in blood_voice." } }
+    asr.Models.parse(move model, move vad)?
+}
+
+/// A WAV file as 16 kHz, one channel.
+fn load_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }
+    let clip = audio.decode_wav_mono(bytes) catch { _ => fail asr.Bad { why: "$path is not a WAV file that can be read" } }
+    if clip.sample_rate.to_u64() == asr.RATE { return clip.samples.clone() }
+    if clip.sample_rate < 4000 || clip.sample_rate > 384_000 { fail asr.Bad { why: "$path has a sample rate that cannot be used" } }
+    let r = audio.MonoResampler.new(clip.sample_rate, asr.RATE.to_u32())
+    let out: Vec<f32> = []
+    let some = Vec.filled<f32>(4096, 0.0)
+    let at: u64 = 0
+    let all = clip.samples.len()
+    while at < all {
+        let c = r.process(clip.samples[at..std.num.min(at + 1024, all)], mut some)
+        for i in 0..c.written { out.push(some[i]) }
+        at += c.consumed
+        if c.consumed == 0 && c.written == 0 { break }
+    }
+    while true {
+        let n = r.flush(mut some)
+        if n == 0 { break }
+        for i in 0..n { out.push(some[i]) }
+    }
+    out
+}

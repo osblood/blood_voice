@@ -1,0 +1,410 @@
+/// The encoder, a Zipformer2 with full context: filterbank frames (100 a second, 80 numbers) become frames of meaning
+/// (25 a second, 512 numbers). Convolutions first, then stacks of layers that each work at a rate of their own.
+/// All matrices are row by row: time, then channel.
+namespace asr
+
+/// x * scale / rms(x - bias), for each row.
+struct Norm { bias: Vec<f32>, scale: f32 }
+
+fn Norm.load(t: Tensors, name: str, d: u64) -> Norm fails { Bad } {
+    Norm { bias: t.vec("$name.bias", d)?, scale: std.f32.exp(t.vec("$name.log_scale", 1)?[0]) }
+}
+
+fn Norm.apply(n: Norm, mut x: [f32]) {
+    let d = n.bias.len()
+    let b: [f32] = n.bias
+    for r in 0..x.len() / d {
+        let sum: f32 = 0.0
+        for c in 0..d {
+            let v = x[r * d + c] - b[c]
+            sum += v * v
+        }
+        let s = n.scale / std.f32.sqrt(sum / d.to_f32())
+        for c in 0..d { x[r * d + c] = x[r * d + c] * s }
+    }
+}
+
+/// x = orig + (x - orig) * scale, by channel.
+fn bypass(orig: [f32], mut x: [f32], scale: [f32]) {
+    let d = scale.len()
+    for r in 0..x.len() / d {
+        let o = orig[r * d..(r + 1) * d]
+        for c in 0..d { x[r * d + c] = o[c] + (x[r * d + c] - o[c]) * scale[c] }
+    }
+}
+
+/// The place of a frame, `v` frames away, as `d` numbers.
+fn place_of(v: f32, d: u64, mut out: Vec<f32>) {
+    let root = std.f32.sqrt(d.to_f32())
+    let away = root * (std.f32.ln(std.f32.abs(v) + root) - std.f32.ln(root))
+    let x = if v < 0.0 { -away } else { away }
+    let a = std.f32.atan(x / (d.to_f32() / 6.2831855))
+    for f in 0..d / 2 {
+        let (s, c) = std.f32.sin_cos(a * (f + 1).to_f32())
+        out.push(c)
+        out.push(if 2 * f + 1 == d - 1 { 1.0 } else { s })
+    }
+}
+
+struct Feed { inp: Linear, out: Linear }
+
+fn Feed.load(t: Tensors, name: str, d: u64) -> Feed fails { Bad } {
+    let inp = t.linear("$name.in_proj", true, 0, d)?
+    let out = t.linear("$name.out_proj", true, d, inp.n())?
+    Feed { inp: move inp, out: move out }
+}
+
+fn Feed.add_to(f: Feed, mut x: [f32], t: u64) {
+    let h = f.inp.apply(x, t)
+    swoosh_l(mut h)
+    add(mut x, f.out.apply(h, t))
+}
+
+/// Which frames look at which: heads x t x t.
+struct Attention { inp: Linear, pos: Linear, heads: u64, qd: u64, pd: u64 }
+
+fn Attention.weights(a: Attention, x: [f32], t: u64, places: [f32]) -> Vec<f32> {
+    let y = a.inp.apply(x, t)
+    let w = a.inp.n()
+    let qdim = a.heads * a.qd
+    let np = 2 * t - 1
+    let p = a.pos.apply(places, np)
+    let out: Vec<f32> = []
+    let q = Vec.filled<f32>(t * a.qd, 0.0)
+    let runs = Vec.filled<f32>(a.pd * np, 0.0)
+    for h in 0..a.heads {
+        for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + h * a.qd + c] } }
+        let score = product(q, t, Packed.rows(y, t, a.qd, w, qdim + h * a.qd), [])
+        // Frame i sees frame j at place t - 1 - i + j.
+        for n in 0..np { for c in 0..a.pd { runs[c * np + n] = p[(n * a.heads + h) * a.pd + c] } }
+        for i in 0..t {
+            for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * qdim + h * a.pd + c], runs, c * np + t - 1 - i, t) }
+            softmax(mut score.slice_mut(i * t, (i + 1) * t))
+        }
+        out.append_copy(score)
+    }
+    out
+}
+
+/// For each head its weights (t x t, one after another) times its d columns of `v`.
+fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> {
+    let w = heads * d
+    if heads == 1 { return product(weights[0..t * t], t, Packed.cols(v, t, d, d, 0), []) }
+    let out = Vec.filled<f32>(t * w, 0.0)
+    for h in 0..heads {
+        let o = product(weights[h * t * t..(h + 1) * t * t], t, Packed.cols(v, t, d, w, h * d), [])
+        for i in 0..t { for c in 0..d { out[i * w + h * d + c] = o[i * d + c] } }
+    }
+    out
+}
+
+fn Feed.look(f: Feed, mut x: [f32], t: u64, weights: [f32], heads: u64) {
+    let v = f.inp.apply(x, t)
+    add(mut x, f.out.apply(mix(weights, heads, t, v, f.inp.n() / heads), t))
+}
+
+/// The same with a gate before and after, and only the first head.
+fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) {
+    let z = f.inp.apply(x, t)
+    let d = f.inp.n() / 3
+    let v = Vec.filled<f32>(t * d, 0.0)
+    for i in 0..t {
+        let r = z[i * 3 * d..(i + 1) * 3 * d]
+        for c in 0..d { v[i * d + c] = r[d + c] * tanh(r[c]) }
+    }
+    let o = mix(weights, 1, t, v, d)
+    for i in 0..t {
+        let r = z[(i * 3 + 2) * d..(i * 3 + 3) * d]
+        for c in 0..d { o[i * d + c] = o[i * d + c] * r[c] }
+    }
+    add(mut x, f.out.apply(o, t))
+}
+
+/// A convolution in time, each channel by itself: one part that sees only the past, and one that sees both sides.
+/// Weights are by tap, then channel.
+struct Conv { inp: Linear, past: Vec<f32>, past_b: Vec<f32>, both: Vec<f32>, both_b: Vec<f32>, edge: Vec<f32>, out: Linear, d: u64, k: u64 }
+
+fn Conv.load(t: Tensors, name: str, d: u64, k: u64) -> Conv fails { Bad } {
+    let deep = "$name.depthwise_conv"
+    let scale = t.vec("$deep.chunkwise_conv_scale", 2 * d * k)?
+    let edge = transpose(scale[0..d * k], d, k)
+    edge.append_copy(transpose(scale[d * k..2 * d * k], d, k))
+    Conv {
+        inp: t.linear("$name.in_proj", true, 2 * d, d)?
+        past: transpose(t.vec("$deep.causal_conv.weight", d * (k / 2 + 1))?, d, k / 2 + 1)
+        past_b: t.vec("$deep.causal_conv.bias", d)?
+        both: transpose(t.vec("$deep.chunkwise_conv.weight", d * k)?, d, k)
+        both_b: t.vec("$deep.chunkwise_conv.bias", d)?
+        edge: move edge
+        out: t.linear("$name.out_proj", true, d, d)?
+        d
+        k
+    }
+}
+
+fn Conv.add_to(v: Conv, mut x: [f32], t: u64) {
+    let d = v.d
+    let k = v.k
+    let before = k / 2
+    let z = v.inp.apply(x, t)
+    let g = Vec.filled<f32>(t * d, 0.0)
+    for i in 0..t {
+        let r = z[i * 2 * d..(i + 1) * 2 * d]
+        for c in 0..d { g[i * d + c] = r[c] * sigmoid(r[d + c]) }
+    }
+    let y = Vec.filled<f32>(t * d, 0.0)
+    let b = Vec.filled<f32>(d, 0.0)
+    for i in 0..t {
+        for c in 0..d { y[i * d + c] = v.past_b[c] }
+        for u in 0..before + 1 { if i + u >= before { add_times(mut y, i * d, v.past, u * d, g, (i + u - before) * d, d) } }
+        for c in 0..d { b[c] = v.both_b[c] }
+        let first = if i < before { before - i } else { 0 }
+        for u in first..std.num.min(k, t + before - i) { add_times(mut b, 0, v.both, u * d, g, (i + u - before) * d, d) }
+        // Near the first and the last frame the part that sees both sides counts more or less.
+        let left: Option<u64> = if i < k { .Some(i) } else { .None }
+        let right: Option<u64> = if t < k { .Some(k - t + i) } else if i >= t - k { .Some(i - (t - k)) } else { .None }
+        if left is .Some(j) { edge_by(v.edge, j * d, right, k, b, mut y, i * d) } else if right is .Some(j) {
+            for c in 0..d { y[i * d + c] += b[c] * (1.0 + v.edge[(k + j) * d + c]) }
+        } else {
+            for c in 0..d { y[i * d + c] += b[c] }
+        }
+    }
+    swoosh_r(mut y)
+    add(mut x, v.out.apply(y, t))
+}
+
+fn edge_by(edge: [f32], l: u64, right: Option<u64>, k: u64, b: [f32], mut y: [f32], at: u64) {
+    let d = b.len()
+    if right is .Some(j) {
+        for c in 0..d { y[at + c] += b[c] * (1.0 + edge[l + c] + edge[(k + j) * d + c]) }
+    } else {
+        for c in 0..d { y[at + c] += b[c] * (1.0 + edge[l + c]) }
+    }
+}
+
+struct Layer {
+    attention: Attention
+    ff1: Feed
+    ff2: Feed
+    ff3: Feed
+    gated: Feed
+    look1: Feed
+    look2: Feed
+    conv1: Conv
+    conv2: Conv
+    norm: Norm
+    pass: Vec<f32>
+    pass_mid: Vec<f32>
+}
+
+fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, places: [f32]) {
+    let orig = x.clone()
+    let w = l.attention.weights(x, t, places)
+    let heads = l.attention.heads
+    l.ff1.add_to(mut x, t)
+    l.gated.gated(mut x, t, w)
+    l.look1.look(mut x, t, w, heads)
+    l.conv1.add_to(mut x, t)
+    l.ff2.add_to(mut x, t)
+    bypass(orig, mut x, l.pass_mid)
+    l.look2.look(mut x, t, w, heads)
+    l.conv2.add_to(mut x, t)
+    l.ff3.add_to(mut x, t)
+    l.norm.apply(mut x)
+    bypass(orig, mut x, l.pass)
+}
+
+/// Layers that work on one of every `ds` frames.
+struct Stack { layers: Vec<Layer>, d: u64, ds: u64, down: Vec<f32>, combine: Vec<f32> }
+
+/// Each `w.len()` rows become one, their sum by weight. The last row stands for those after it.
+fn fewer(x: [f32], t: u64, d: u64, w: [f32]) -> Vec<f32> {
+    let n = (t + w.len() - 1) / w.len()
+    let out = Vec.filled<f32>(n * d, 0.0)
+    for i in 0..n { for k in 0..w.len() { add_scaled(mut out, i * d, w[k], x, std.num.min(i * w.len() + k, t - 1) * d, d) } }
+    out
+}
+
+fn Stack.forward(s: Stack, move x: Vec<f32>, t: u64, pos_dim: u64) -> Vec<f32> {
+    let few = (t + s.ds - 1) / s.ds
+    let y = if s.ds == 1 { x.clone() } else { fewer(x, t, s.d, s.down) }
+    let places: Vec<f32> = []
+    for i in 0..2 * few - 1 { place_of(i.to_f32() - (few - 1).to_f32(), pos_dim, mut places) }
+    for l in s.layers { l.forward(mut y, few, places) }
+    if s.ds == 1 { return y }
+    let up: Vec<f32> = Vec.filled<f32>(t * s.d, 0.0)
+    for i in 0..t { for c in 0..s.d { up[i * s.d + c] = y[i / s.ds * s.d + c] } }
+    bypass(x, mut up, s.combine)
+    up
+}
+
+/// The convolutions before the stacks: they halve the frames, and turn 80 bands into the width of the first stack.
+struct Front { c0: Linear, c1: Linear, c2: Linear, deep: Vec<f32>, deep_b: Vec<f32>, pw1: Linear, pw2: Linear, out: Linear, norm: Option<Norm> }
+
+const WIDE: u64 = 19
+const CH: u64 = 128
+
+/// A 3 x 3 convolution of t x f x cin, with `pf` bands of zeros at both sides, then swoosh, or swash in a Zapformer.
+fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bool) -> Vec<f32> {
+    let cin = l.w.k / 9
+    let rows = (t - 3) / st + 1
+    let cols = (f + 2 * pf - 3) / sf + 1
+    let col = Vec.filled<f32>(rows * cols * 9 * cin, 0.0)
+    for i in 0..rows {
+        for j in 0..cols {
+            let to = (i * cols + j) * 9 * cin
+            for a in 0..3u64 {
+                for b in 0..3u64 {
+                    let ff = j * sf + b
+                    if ff < pf || ff >= f + pf { continue }
+                    let at = ((i * st + a) * f + ff - pf) * cin
+                    for c in 0..cin { col[to + (a * 3 + b) * cin + c] = x[at + c] }
+                }
+            }
+        }
+    }
+    let y = l.apply(col, rows * cols)
+    if zap { swash(mut y) } else { swoosh_r(mut y) }
+    y
+}
+
+/// The frames after the front, for `t` frames of the filterbank.
+fn front_frames(t: u64) -> u64 { (t - 7) / 2 }
+
+fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> {
+    let zap = e.norm is .None
+    let a = conv3(x, t, BINS, e.c0, 1, 1, 1, zap)
+    let b = conv3(a, t - 2, BINS, e.c1, 2, 2, 0, zap)
+    let half = (t - 5) / 2 + 1
+    let r = conv3(b, half, 39, e.c2, 1, 2, 0, zap)
+    let n = front_frames(t)
+    let row = WIDE * CH
+    let y = Vec.filled<f32>(n * row, 0.0)
+    for i in 0..n {
+        for f in 0..WIDE {
+            let to = i * row + f * CH
+            for c in 0..CH { y[to + c] = e.deep_b[c] }
+            for dt in 0..7u64 {
+                if i + dt < 3 || i + dt - 3 >= n { continue }
+                for df in 0..7u64 {
+                    if f + df < 3 || f + df - 3 >= WIDE { continue }
+                    add_times(mut y, to, e.deep, (dt * 7 + df) * CH, r, (i + dt - 3) * row + (f + df - 3) * CH, CH)
+                }
+            }
+        }
+    }
+    let h = e.pw1.apply(y, n * WIDE)
+    if zap { swash(mut h) } else { swoosh_l(mut h) }
+    let z = e.pw2.apply(h, n * WIDE)
+    add(mut z, r)
+    let o = e.out.apply(z, n)
+    if e.norm is .Some(norm) { norm.apply(mut o) } else { for i in 0..o.len() { o[i] = o[i] * 0.15 } }
+    o
+}
+
+/// `names`: of its three convolutions. `a`, `b`: the channels after the first and the second.
+fn Front.load(t: Tensors, d0: u64, names: [str], a: u64, b: u64, move norm: Option<Norm>) -> Front fails { Bad } {
+    let conv = "encoder_embed.conv"
+    let next = "encoder_embed.convnext"
+    let pw1 = t.linear("$next.pointwise_conv1", true, 0, CH)?
+    Front {
+        c0: t.linear_from("$conv.${names[0]}", a, 9, { p => p })?
+        c1: t.linear_from("$conv.${names[1]}", b, 9 * a, { p => p % a * 9 + p / a })?
+        c2: t.linear_from("$conv.${names[2]}", CH, 9 * b, { p => p % b * 9 + p / b })?
+        deep: transpose(t.vec("$next.depthwise_conv.weight", CH * 49)?, CH, 49)
+        deep_b: t.vec("$next.depthwise_conv.bias", CH)?
+        pw2: t.linear("$next.pointwise_conv2", true, CH, pw1.n())?
+        pw1: move pw1
+        out: t.linear_from("encoder_embed.out", d0, WIDE * CH, { p => p % CH * WIDE + p / CH })?
+        norm: move norm
+    }
+}
+
+struct Encoder { front: Front, stacks: Vec<Stack>, down: Vec<f32>, pos_dim: u64, d: u64 }
+
+fn Encoder.load(t: Tensors) -> Encoder fails { Bad } {
+    let pos_dim = t.setting("pos_dim", 2, 1024)?
+    let stacks: Vec<Stack> = []
+    let widest: u64 = 0
+    for s in 0..t.setting("n_stacks", 1, 16)? {
+        let d = t.setting("encoder_dim.$s", 4, 4096)?
+        let ds = t.setting("downsampling_factor.$s", 1, 64)?
+        let heads = t.setting("num_heads.$s", 1, 64)?
+        let qd = t.setting("query_head_dim.$s", 1, 1024)?
+        let pd = t.setting("pos_head_dim.$s", 1, 1024)?
+        let k = t.setting("cnn_module_kernel.$s", 1, 255)?
+        let base = if ds == 1 { "encoder.encoders.$s" } else { "encoder.encoders.$s.encoder" }
+        let layers: Vec<Layer> = []
+        for l in 0..t.setting("num_encoder_layers.$s", 1, 64)? {
+            let p = "$base.layers.$l"
+            layers.push(Layer {
+                attention: Attention {
+                    inp: t.linear("$p.self_attn_weights.in_proj", true, heads * (2 * qd + pd), d)?
+                    pos: t.linear("$p.self_attn_weights.linear_pos", false, heads * pd, pos_dim)?
+                    heads
+                    qd
+                    pd
+                }
+                ff1: Feed.load(t, "$p.feed_forward1", d)?
+                ff2: Feed.load(t, "$p.feed_forward2", d)?
+                ff3: Feed.load(t, "$p.feed_forward3", d)?
+                gated: Feed {
+                    inp: t.linear("$p.nonlin_attention.in_proj", true, 3 * (3 * d / 4), d)?
+                    out: t.linear("$p.nonlin_attention.out_proj", true, d, 3 * d / 4)?
+                }
+                look1: Feed.load(t, "$p.self_attn1", d)?
+                look2: Feed.load(t, "$p.self_attn2", d)?
+                conv1: Conv.load(t, "$p.conv_module1", d, k)?
+                conv2: Conv.load(t, "$p.conv_module2", d, k)?
+                norm: Norm.load(t, "$p.norm", d)?
+                pass: t.vec("$p.bypass.bypass_scale", d)?
+                pass_mid: t.vec("$p.bypass_mid.bypass_scale", d)?
+            })
+        }
+        let down: Vec<f32> = []
+        let combine: Vec<f32> = []
+        if ds > 1 {
+            down = t.vec("encoder.encoders.$s.downsample.bias", ds)?
+            softmax(mut down)
+            combine = t.vec("encoder.encoders.$s.out_combiner.bypass_scale", d)?
+        }
+        widest = std.num.max(widest, d)
+        stacks.push(Stack { layers: move layers, d, ds, down: move down, combine: move combine })
+    }
+    let d0 = stacks[0].d
+    let down = t.get("encoder.downsample_output.bias")?.v.clone()
+    softmax(mut down)
+    let front = Front.load(t, d0, ["0", "4", "7"], 8, 32, .Some(Norm.load(t, "encoder_embed.out_norm", d0)?))?
+    Encoder { front: move front, stacks: move stacks, down: move down, pos_dim, d: widest }
+}
+
+/// The frames of meaning for `t` frames (at least 16) of the filterbank, in the language that `lang` stands for.
+fn Encoder.apply(e: Encoder, x: [f32], t: u64, lang: [f32]) -> Vec<f32> {
+    let n = front_frames(t)
+    let cur = e.front.apply(x, t)
+    let cd = lang.len()
+    for i in 0..n { for c in 0..cd { cur[i * cd + c] += lang[c] } }
+    let outs: Vec<Vec<f32>> = []
+    for s in e.stacks {
+        if s.d != cd {
+            // Another width: the channels too many go, those too few are zero.
+            let y = Vec.filled<f32>(n * s.d, 0.0)
+            for i in 0..n { for c in 0..std.num.min(s.d, cd) { y[i * s.d + c] = cur[i * cd + c] } }
+            cur = move y
+            cd = s.d
+        }
+        cur = s.forward(move cur, n, e.pos_dim)
+        outs.push(cur.clone())
+    }
+    // The last stack, then the channels that only an earlier, wider one has.
+    let full = Vec.filled<f32>(n * e.d, 0.0)
+    let have: u64 = 0
+    for back in 0..outs.len() {
+        let s = outs.len() - 1 - back
+        let d = e.stacks[s].d
+        if d <= have { continue }
+        for i in 0..n { for c in have..d { full[i * e.d + c] = outs[s][i * d + c] } }
+        have = d
+    }
+    fewer(full, n, e.d, e.down)
+}

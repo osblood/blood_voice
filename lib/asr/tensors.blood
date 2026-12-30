@@ -1,0 +1,201 @@
+/// The model file (.tzf, versions 1 to 7): settings, texts, tensors by name and the pieces of the vocabulary.
+namespace asr
+
+/// Why a model file or a call was refused.
+pub struct Bad { why: str }
+
+/// Reads numbers and texts one after another, and never past the end.
+@derive(Copy)
+struct Cursor { at: u64 = 0 }
+
+fn short() -> Bad { Bad { why: "model file: truncated" } }
+
+fn u32_at(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+fn f32_at(b: [u8], i: u64) -> f32 { std.f32.from_bits(u32_at(b, i)) }
+
+fn Cursor.skip(mut c: Cursor, b: [u8], n: u64) -> u64 fails { Bad } {
+    let start = c.at
+    if n > b.len() || start > b.len() - n { fail short() }
+    c.at = start + n
+    start
+}
+
+fn Cursor.byte(mut c: Cursor, b: [u8]) -> u8 fails { Bad } {
+    let i = c.skip(b, 1)?
+    b[i]
+}
+
+fn Cursor.word(mut c: Cursor, b: [u8]) -> u64 fails { Bad } {
+    let i = c.skip(b, 4)?
+    u32_at(b, i).to_u64()
+}
+
+fn Cursor.text(mut c: Cursor, b: [u8]) -> str fails { Bad } {
+    let i = c.skip(b, 2)?
+    let n = b[i].to_u64() | (b[i + 1].to_u64() << 8)
+    let j = c.skip(b, n)?
+    std.text.from_utf8_slice(b[j..j + n]) catch { _ => fail Bad { why: "model file: bad utf-8" } }
+}
+
+fn Cursor.align(mut c: Cursor, b: [u8]) fails { Bad } {
+    let over = c.at % 4
+    if over != 0 { let _ = c.skip(b, 4 - over)? }
+}
+
+/// Where a tensor lies in the file. `bits` 0: f32 values. Else codes of 8 or 4 bits, with one scale for each `group` of a row.
+struct Place { dims: Vec<u64>, bits: u64 = 0, group: u64 = 0, row: u64 = 0, at: u64, scale_at: u64 = 0, half: bool = false }
+
+pub struct Tensors {
+    bytes: Vec<u8>
+    settings: Map<str, i64>
+    texts: Map<str, str>
+    places: Map<str, Place>
+    pieces: Vec<str>
+}
+
+/// A tensor as f32 values, row by row.
+struct Tensor { dims: Vec<u64>, v: Vec<f32> }
+
+/// Values in a row: all dimensions but the first.
+fn Tensor.cols(t: Tensor) -> u64 {
+    let n: u64 = 1
+    for i in 1..t.dims.len() { n *= t.dims[i] }
+    n
+}
+
+fn Tensors.parse(move bytes: Vec<u8>) -> Tensors fails { Bad } {
+    let settings: Map<str, i64> = Map.new()
+    let texts: Map<str, str> = Map.new()
+    let places: Map<str, Place> = Map.new()
+    let pieces: Vec<str> = []
+    {
+        let b: [u8] = bytes
+        let c = Cursor {}
+        let _ = c.skip(b, 4)?
+        if b[0] != 'T' || b[1] != 'Z' || b[2] != 'F' || b[3] < '1' || b[3] > '7' { fail Bad { why: "not a tinyasr model file (TZF1 to TZF7)" } }
+        let version = b[3] - '0'
+        for _ in 0..c.word(b)? {
+            let k = c.text(b)?
+            let v = c.word(b)?.to_u32().to_i32().to_i64()
+            settings.insert(move k, v)
+        }
+        if version >= 3 {
+            for _ in 0..c.word(b)? {
+                let k = c.text(b)?
+                let v = c.text(b)?
+                texts.insert(move k, move v)
+            }
+        }
+        for _ in 0..c.word(b)? {
+            let k = c.text(b)?
+            let coded = version >= 2 && c.byte(b)? == 1
+            let dims: Vec<u64> = []
+            let n: u64 = 1
+            for _ in 0..c.byte(b)?.to_u64() {
+                let d = c.word(b)?
+                if d != 0 && n > (1u64 << 40) / d { fail Bad { why: "model file: corrupted tensor header" } }
+                n *= d
+                dims.push(d)
+            }
+            if !coded {
+                c.align(b)?
+                let at = c.skip(b, n * 4)?
+                places.insert(move k, Place { dims: move dims, at })
+                continue
+            }
+            let bits = c.byte(b)?.to_u64()
+            let group = c.word(b)?
+            let half = c.byte(b)? == 1
+            if dims.is_empty() || n == 0 || group == 0 || (bits != 8 && bits != 4) { fail Bad { why: "model file: corrupted tensor header" } }
+            c.align(b)?
+            let row = (n / dims[0] + group - 1) / group * group
+            let total = dims[0] * row
+            let at = c.skip(b, if bits == 8 { total } else { (total + 1) / 2 })?
+            c.align(b)?
+            let scale_at = c.skip(b, total / group * (if half { 2 } else { 4 }))?
+            places.insert(move k, Place { dims: move dims, bits, group, row, at, scale_at, half })
+        }
+        for _ in 0..c.word(b)? { pieces.push(c.text(b)?) }
+    }
+    Tensors { bytes: move bytes, settings: move settings, texts: move texts, places: move places, pieces: move pieces }
+}
+
+fn Tensors.has(t: Tensors, name: str) -> bool { t.places.contains(name) }
+
+/// A setting, which must lie in lo..=hi.
+fn Tensors.setting(t: Tensors, name: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let v = t.settings.lookup(name) ?? -1
+    if v < 0 || v.to_u64() < lo || v.to_u64() > hi { fail Bad { why: "model file: the setting $name is missing or out of range" } }
+    v.to_u64()
+}
+
+/// The tensor `name`, its codes turned into f32.
+fn Tensors.get(t: Tensors, name: str) -> Tensor fails { Bad } {
+    let .Some(p) = t.places.get_view(name) else { fail Bad { why: "model file: the tensor $name is missing" } }
+    let n: u64 = 1
+    for d in p.dims { n *= d }
+    let b: [u8] = t.bytes
+    let v = Vec.filled<f32>(n, 0.0)
+    if p.bits == 0 {
+        for i in 0..n { v[i] = f32_at(b, p.at + i * 4) }
+        return Tensor { dims: p.dims.clone(), v: move v }
+    }
+    let rows = p.dims[0]
+    let cols = n / rows
+    for r in 0..rows {
+        for c in 0..cols {
+            if c % p.group != 0 { continue }
+            // One group: its scale, then its codes.
+            let s = r * (p.row / p.group) + c / p.group
+            let scale = if p.half {
+                std.f16.from_bits((b[p.scale_at + s * 2].to_u32() | (b[p.scale_at + s * 2 + 1].to_u32() << 8)).to_u16()).to_f32()
+            } else {
+                f32_at(b, p.scale_at + s * 4)
+            }
+            let end = std.num.min(c + p.group, cols)
+            for j in c..end {
+                let i = r * p.row + j
+                let code = if p.bits == 8 {
+                    b[p.at + i].to_i8().to_i32()
+                } else {
+                    let two = b[p.at + i / 2]
+                    (if i % 2 == 0 { two & 15 } else { two >> 4 }).to_i32() - 8
+                }
+                v[r * cols + j] = code.to_f32() * scale
+            }
+        }
+    }
+    Tensor { dims: p.dims.clone(), v: move v }
+}
+
+/// The tensor `name`, of exactly `n` values.
+fn Tensors.vec(t: Tensors, name: str, n: u64) -> Vec<f32> fails { Bad } {
+    let x = t.get(name)?
+    if x.v.len() != n { fail Bad { why: "model file: $name has ${x.v.len()} values, not $n" } }
+    let Tensor { v, .. } = move x
+    v
+}
+
+/// `name`.weight and, with `bias`, `name`.bias as a layer with `k` inputs. `n` 0: any number of outputs.
+fn Tensors.linear(t: Tensors, name: str, bias: bool, n: u64, k: u64) -> Linear fails { Bad } {
+    let w = t.get("$name.weight")?
+    let rows = w.dims[0]
+    if rows == 0 || (n != 0 && n != rows) || w.cols() != k { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
+    let b: Vec<f32> = if bias { t.vec("$name.bias", rows)? } else { [] }
+    Linear.new(w.v, rows, k, move b)
+}
+
+/// The same, with input `p` of the layer taken from column `from(p)` of the file.
+fn Tensors.linear_from(t: Tensors, name: str, n: u64, k: u64, from: u64 -> u64) -> Linear fails { Bad } {
+    let w = t.get("$name.weight")?
+    if w.dims[0] != n || w.cols() != k { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
+    let v = Vec.filled<f32>(n * k, 0.0)
+    for p in 0..k {
+        let q = from(p)
+        for r in 0..n { v[r * k + p] = w.v[r * k + q] }
+    }
+    Linear.new(v, n, k, t.vec("$name.bias", n)?)
+}

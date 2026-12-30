@@ -1,0 +1,87 @@
+/// The microphone of a Mac. `Mic.start`, then `take` what was said since the last time, at least each second, then `stop`.
+namespace mic
+
+/// Samples in a second: one channel.
+pub const RATE: u32 = 16_000
+
+/// Samples in a buffer (0.05 s), and how many buffers there are: with all of them it can wait for 3 s.
+const PART: u32 = 800
+const PARTS: u64 = 60
+
+/// Why it does not listen: the number that the system gave.
+pub struct Silent { code: i32 }
+
+/// AudioStreamBasicDescription.
+@repr(C) @derive(Copy)
+pub struct Format { rate: f64, id: u32, flags: u32, packet: u32, frames: u32, frame: u32, channels: u32, bits: u32, zero: u32 }
+
+/// The start of an AudioQueueBuffer.
+@repr(C) @derive(Copy)
+pub struct Header { capacity: u32 = 0, gap: u32 = 0, data: u64 = 0, bytes: u32 = 0, rest: u32 = 0 }
+
+/// AudioToolbox, of which each function can be called from any thread. Its pointers are numbers here.
+pub shareable extern service Queue {
+    fn new_input(format: Format, full: fn(u64, u64, u64, u64, u32, u64) -> (), user: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewInput"
+    fn allocate(queue: u64, bytes: u32, mut buffer: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn enqueue(queue: u64, buffer: u64, packets: u32, descriptions: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn begin(queue: u64, when: u64) -> i32 = "AudioQueueStart"
+    fn end(queue: u64, now: u8) -> i32 = "AudioQueueStop"
+    fn dispose(queue: u64, now: u8) -> i32 = "AudioQueueDispose"
+    fn header(mut to: Header, buffer: u64, bytes: u64) -> u64 = "memcpy"
+    fn copy(@ptr mut to: [i16], data: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+/// The buffers that are full and not taken yet, the oldest first.
+struct Full { buffers: Vec<u64> = [] }
+
+/// The system calls this on a thread of its own. It only writes down which buffer is full.
+fn full(user: u64, _queue: u64, buffer: u64, _when: u64, _packets: u32, _descriptions: u64) {
+    // Only `take` can have the list at the same time, and that is short.
+    for _ in 0..100_000 { if std.hot.try_with_box_mut<Full, ()>(user, { mut s => s.buffers.push(buffer) }) is .Some(_) { return } }
+}
+
+pub struct Mic { queue: u64, full: u64 }
+
+pub fn Mic.start() -> Mic needs { Queue } fails { Silent } {
+    let .Ok(box) = std.hot.try_box_new_shared(Full {}) else { fail Silent { code: -1 } }
+    // Linear PCM ("lpcm"), 16 bits, signed, packed. The system turns what the microphone gives into this.
+    let f = Format { rate: RATE.to_f64(), id: 0x6c70636d, flags: 12, packet: 2, frames: 1, frame: 2, channels: 1, bits: 16, zero: 0 }
+    let queue: u64 = 0
+    let code = Queue.new_input(f, full, box, 0, 0, 0, mut queue)
+    for _ in 0..PARTS {
+        let buffer: u64 = 0
+        if code == 0 { code = Queue.allocate(queue, PART * 2, mut buffer) }
+        if code == 0 { code = Queue.enqueue(queue, buffer, 0, 0) }
+    }
+    if code == 0 { code = Queue.begin(queue, 0) }
+    let m = Mic { queue, full: box }
+    if code != 0 {
+        m.stop()
+        fail Silent { code }
+    }
+    m
+}
+
+/// What was said since the last time.
+pub fn Mic.take(m: Mic) -> Vec<f32> needs { Queue } {
+    let out: Vec<f32> = []
+    let some = Vec.filled<i16>(PART.to_u64(), 0)
+    let buffers = std.hot.try_with_box_mut<Full, Vec<u64>>(m.full, { mut s => std.mem.take(mut s.buffers) }) ?? []
+    for b in buffers {
+        let h = Header {}
+        let _ = Queue.header(mut h, b, 24)
+        let n = std.num.min(h.bytes / 2, PART).to_u64()
+        if n > 0 { let _ = Queue.copy(mut some, h.data, n * 2) }
+        for i in 0..n { out.push(some[i].to_f32() / 32768.0) }
+        let _ = Queue.enqueue(m.queue, b, 0, 0)
+    }
+    out
+}
+
+pub fn Mic.stop(m: Mic) needs { Queue } {
+    if m.queue != 0 {
+        let _ = Queue.end(m.queue, 1)
+        let _ = Queue.dispose(m.queue, 1)
+    }
+    let _ = std.hot.try_box_drop<Full>(m.full)
+}

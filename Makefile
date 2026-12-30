@@ -1,0 +1,40 @@
+.DEFAULT_GOAL := build
+export PATH := $(HOME)/.local/blood:$(PATH)
+include lib.mk
+
+BIN    := $(or $(PATH_BIN),$(HOME)/hero/bin)
+MODELS := $(HOME)/hero/var/voice
+FROM   := https://raw.githubusercontent.com/dkaraush/tinyasr/main/models
+
+.PHONY: build check test models install push help
+build: libs ## The program, in target/hvoice
+	@[ -e package.lock ] || blood pkg lock
+	@mkdir -p target
+	@$(BLOOD_LIB)/scripts/build_window.py hvoice.main target/hvoice.new && mv -f target/hvoice.new target/hvoice
+
+check: libs ## Types, style and tests
+	@blood check && blood lint asr && blood lint mic && blood lint hvoice && $(MAKE) --no-print-directory test
+
+test: libs ## The tests. Those of the model need `make models` and `make samples`
+	@blood test --release asr && blood test --release hvoice
+
+models: ## The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and for speech (72 MB)
+	@mkdir -p $(MODELS)
+	@cd $(MODELS) && for f in en-es-it-pt.tzf.gz nl-sv-no-da-is-af.tzf.gz silero_vad.onnx.gz; do \
+	    [ -s $$f ] || { curl -fL --retry 3 -o $$f.part $(FROM)/$$f && gzip -t < $$f.part && mv $$f.part $$f; } || exit 1; done
+	@ls -l $(MODELS)
+
+install: build ## Put it in ~/hero/bin
+	@mkdir -p $(BIN) && cp target/hvoice $(BIN)/hvoice.new && mv -f $(BIN)/hvoice.new $(BIN)/hvoice
+
+push: check libs-pushed ## make push M='why'
+	@lab repo push . -m "$(M)"
+
+help: ## This list
+	@grep -hE '^[a-z-]+:.*##' Makefile lib.mk | sed 's/:.*## /\t/'
+
+samples: ## Two short recordings for the tests, by the voices of a Mac
+	@mkdir -p $(MODELS)
+	@say -v Samantha -o $(MODELS)/test_en.wav --data-format=LEI16@16000 "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
+	@say -v Xander -o $(MODELS)/test_nl.wav --data-format=LEI16@22050 "Goedemorgen. Vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
+.PHONY: samples

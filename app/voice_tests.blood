@@ -1,0 +1,115 @@
+/// With the real models (`make models`) and two recordings (`make samples`).
+namespace hvoice
+
+const EN: str = "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
+const NL: str = "Goedemorgen, vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
+
+fn joined(mut out: str, ws: Vec<asr.Word>) {
+    if out != "" { out.push(" ") }
+    out.push(text_of(ws))
+}
+
+fn whole(lang: str) -> str needs { std.sys.Fs, std.sys.Env } fails { asr.Bad } {
+    let m = load_models(models_dir(), lang)?
+    let t = asr.Transcription.new(m, lang)?
+    t.push(load_sound("${models_dir()}/test_$lang.wav")?)
+    t.finish()
+    let out = ""
+    while t.next(m) is .Some(ws) { joined(mut out, ws) }
+    out
+}
+
+test "it writes English" {
+    provide { std.sys.Host } { assert whole("en")? == EN }
+}
+
+test "it writes Dutch, from another sample rate" {
+    provide { std.sys.Host } { assert whole("nl")? == NL }
+}
+
+/// As from a microphone: 0.1 s at a time, with silence after it, and a look at what is being said each second.
+fn spoken(lang: str) -> (str, u64, bool) needs { std.sys.Fs, std.sys.Env } fails { asr.Bad } {
+    let m = load_models(models_dir(), lang)?
+    let t = asr.Transcription.new(m, lang)?
+    t.live(m)
+    let sound = load_sound("${models_dir()}/test_$lang.wav")?
+    for _ in 0..asr.RATE * 4 { sound.push(0.0) }
+    let out = ""
+    let looks: u64 = 0
+    let at: u64 = 0
+    while at < sound.len() {
+        t.push(sound.slice(at, std.num.min(at + 1600, sound.len())))
+        while t.next(m) is .Some(ws) { joined(mut out, ws) }
+        if at % 16000 == 0 && t.preview(m) != "" { looks += 1 }
+        at += 1600
+    }
+    // All is there before the sound ends.
+    (move out, looks, t.preview(m) == "")
+}
+
+test "live, the words come while one speaks" {
+    provide { std.sys.Host } {
+        for (lang, last) in [("en", "hear me?"), ("nl", "zon weer.")] {
+            let (text, looks, empty) = spoken(lang)?
+            assert text.ends_with(last)
+            assert looks >= 3
+            assert empty
+        }
+    }
+}
+
+test "live, a first sound in Dutch is not shown as English" {
+    provide { std.sys.Host } {
+        let m = load_models(models_dir(), "nl")?
+        let t = asr.Transcription.new(m, "nl")?
+        t.live(m)
+        let sound = load_sound("${models_dir()}/test_nl.wav")?
+        let at: u64 = 0
+        let first = ""
+        while first == "" && at < sound.len() {
+            t.push(sound.slice(at, std.num.min(at + 4800, sound.len())))
+            first = t.preview(m)
+            at += 4800
+        }
+        assert first.starts_with("Goedemorgen")
+    }
+}
+
+fn open(name: str) -> poraui.scene.Harness<Model, Msg> {
+    let h = poraui.scene.Harness.open<Model, Msg>(scene(name), 760.0, 620.0, true)
+    h.redraw()
+    move h
+}
+
+test "Speak asks for the language that was chosen, and Stop ends it" {
+    let h = open("empty")
+    h.model.lang = 1
+    h.redraw()
+    assert h.click("page/all/speak/start")
+    assert h.model.orders[0] is .Listen { lang: "nl" }
+    h.model.orders = []
+    h.model.hear(.Listening)
+    h.redraw()
+    assert h.click("page/all/speak/stop")
+    assert h.model.orders[0] is .Stop
+    h.model.orders = []
+    h.model.hear(.Done { seconds: 3.0, ms: 100 })
+    assert h.model.doing == .Nothing
+}
+
+test "words come in, and Clear takes them away" {
+    let h = open("listening")
+    h.model.hear(.Words { text: "Tot ziens.", start: 24.0, end: 25.0 })
+    h.redraw()
+    assert h.model.lines.len() == 3 && h.model.soon == ""
+    assert h.speak("page/all/lines/line2/text").contains("Tot ziens.")
+    assert h.click("page/all/tools/clear")
+    assert h.model.lines.len() == 0
+}
+
+test "a problem is shown, and it is ready again" {
+    let h = open("empty")
+    h.model.order(.Read { path: "/nowhere.wav", lang: "en" }, .Reading)
+    h.model.hear(.Problem { why: "Cannot read /nowhere.wav" })
+    assert h.model.doing == .Nothing && h.model.problem != ""
+}

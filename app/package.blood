@@ -1,0 +1,21 @@
+/// `hvoice`: speech to text, in a window and on the command line.
+Package {
+    name: "hvoice"
+    entry: "hvoice.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "asr", source: .Path { path: "../lib/asr" } }
+        Dep { name: "mic", source: .Path { path: "../lib/mic" }, allow_ffi: true }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "poraui.core" }
+        Dep { name: "poraui.theme" }
+        Dep { name: "poraui" }
+        Dep { name: "poraui.scene" }
+        Dep { name: "poraui.capture", allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "rpcbin" }
+        Dep { name: "command_line" }
+        Dep { name: "ui_debug", allow_ffi: true }
+    ]
+}

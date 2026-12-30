@@ -1,0 +1,275 @@
+/// The other encoder, a Zapformer: what the newer models have, such as the one for Dutch. The same front, then stacks that
+/// see several frames as one wide row, and add what they find to it.
+namespace asr
+
+const FREQS: u64 = 64
+
+/// swash(x) = softplus(4 x - 1) / 4 - 0.08 x - 0.0783, for each value.
+fn swash(mut x: [f32]) {
+    for i in 0..x.len() {
+        let y = 4.0 * x[i] - 1.0
+        x[i] = 0.25 * (std.f32.max(y, 0.0) + ln(1.0 + exp(-std.f32.abs(y)))) - 0.08 * x[i] - 0.07831542
+    }
+}
+
+fn silu(mut x: [f32]) { for i in 0..x.len() { x[i] = x[i] * sigmoid(x[i]) } }
+
+fn mean_square(x: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for v in x { s += v * v }
+    s / x.len().to_f32()
+}
+
+/// Each row to the same loudness.
+@derive(Copy)
+struct Rms { scale: f32, eps: f32 }
+
+fn Rms.load(t: Tensors, name: str) -> Rms fails { Bad } {
+    let e = t.vec("$name.eps", 1)?[0]
+    Rms { scale: t.vec("$name.scale", 1)?[0], eps: std.f32.max(e * e, 1.0e-12) }
+}
+
+fn Rms.apply(n: Rms, mut x: [f32], d: u64) {
+    for r in 0..x.len() / d {
+        let by = n.scale / std.f32.sqrt(mean_square(x[r * d..(r + 1) * d]) + n.eps)
+        for c in 0..d { x[r * d + c] = x[r * d + c] * by }
+    }
+}
+
+/// Each row by the loudness of all rows up to it.
+@derive(Copy)
+struct Running { scale: f32, offset: f32, frames: f32, sum: f32 }
+
+fn Running.load(t: Tensors, name: str) -> Running fails { Bad } {
+    let rms = t.vec("$name.ballast_rms", 1)?[0]
+    let frames = 100.0 * std.f32.abs(t.vec("$name.ballast_frames", 1)?[0])
+    Running { scale: t.vec("$name.scale", 1)?[0], offset: t.vec("$name.offset", 1)?[0], frames, sum: frames * rms * rms }
+}
+
+fn Running.apply(n: Running, mut x: [f32], d: u64) {
+    let sum = n.sum
+    for r in 0..x.len() / d {
+        sum += mean_square(x[r * d..(r + 1) * d])
+        let by = n.scale * std.f32.sqrt((n.frames + (r + 1).to_f32()) / std.f32.max(sum, 1.0e-12)) + n.offset
+        for c in 0..d { x[r * d + c] = std.f32.min(std.f32.max(x[r * d + c] * by, -5.0), 5.0) }
+    }
+}
+
+/// out += the mean of all rows up to each one, by channel weight.
+fn add_means(mut out: [f32], x: [f32], w: [f32]) {
+    let d = w.len()
+    let sum = Vec.filled<f32>(d, 0.0)
+    for r in 0..x.len() / d {
+        let inv = 1.0 / (r + 1).to_f32()
+        for c in 0..d {
+            sum[c] += x[r * d + c]
+            out[r * d + c] += sum[c] * inv * w[c]
+        }
+    }
+}
+
+/// How two frames at each distance look to 64 tones: 2 t - 1 rows of 128.
+fn tones(t: u64) -> Vec<f32> {
+    let low: f64 = 0.001
+    let lo = std.f64.ln(low)
+    let step = (std.f64.ln(1.0 + low) - lo) / (FREQS - 1).to_f64()
+    let f: Vec<f64> = [0.0]
+    for k in 1..FREQS { f.push(3.141592653589793 * (std.f64.exp(lo + step * k.to_f64()) - low)) }
+    let w = 2 * FREQS
+    let out = Vec.filled<f32>((2 * t - 1) * w, 0.0)
+    for k in 0..FREQS {
+        let left = if k == 0 { f[1] - f[0] } else { f[k] - f[k - 1] }
+        let right = if k + 1 == FREQS { f[k] - f[k - 1] } else { f[k + 1] - f[k] }
+        let size = 0.5 * (left + right)
+        out[(t - 1) * w + k] = 1.0
+        for i in 1..t {
+            let d = i.to_f64()
+            let (s, c) = std.f64.sin_cos(f[k] * d)
+            let (sr, cr) = std.f64.sin_cos((f[k] - right) * d)
+            let (sl, cl) = std.f64.sin_cos((f[k] + left) * d)
+            let re = (((c - cr) / (right * d * d) + (c - cl) / (left * d * d)) / size).to_f32()
+            let im = (((s - sr) / (right * d * d) + (s - sl) / (left * d * d)) / size).to_f32()
+            out[(t - 1 + i) * w + k] = re
+            out[(t - 1 + i) * w + FREQS + k] = im
+            out[(t - 1 - i) * w + k] = re
+            out[(t - 1 - i) * w + FREQS + k] = -im
+        }
+    }
+    out
+}
+
+fn Feed.silu_to(f: Feed, mut x: [f32], t: u64) {
+    let h = f.inp.apply(x, t)
+    silu(mut h)
+    add(mut x, f.out.apply(h, t))
+}
+
+struct Look { norm: Rms, qkp: Linear, place: Vec<f32>, vg: Linear, mean: Vec<f32>, out: Linear, heads: u64, qd: u64, pd: u64, vd: u64 }
+
+/// x += what each frame finds in the others. Where it looks comes from `orig`.
+fn Look.add_to(a: Look, mut x: [f32], orig: Vec<f32>, t: u64, tones: Packed) {
+    let h = a.heads
+    let vdim = h * a.vd
+    let w = a.qkp.n()
+    let xq = orig.clone()
+    a.norm.apply(mut xq, a.qkp.w.k)
+    let y = a.qkp.apply(xq, t)
+    let lags = 2 * t - 1
+    let place = product(a.place, h * a.pd, tones, [])
+    let vg = a.vg.apply(x, t)
+    let v = Vec.filled<f32>(t * vdim, 0.0)
+    for i in 0..t {
+        let r = vg[i * 3 * vdim..(i + 1) * 3 * vdim]
+        for c in 0..vdim { v[i * vdim + c] = r[c] * sigmoid(r[vdim + c]) }
+    }
+    let weights: Vec<f32> = []
+    let q = Vec.filled<f32>(t * a.qd, 0.0)
+    let by = 1.0 / std.f32.sqrt(a.qd.to_f32())
+    for hh in 0..h {
+        for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + hh * a.qd + c] * by } }
+        let score = product(q, t, Packed.rows(y, t, a.qd, w, (h + hh) * a.qd), [])
+        for i in 0..t {
+            for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * h * a.qd + hh * a.pd + c], place, (hh * a.pd + c) * lags + t - 1 - i, t) }
+            softmax(mut score.slice_mut(i * t, (i + 1) * t))
+        }
+        weights.append_copy(score)
+    }
+    let o = mix(weights, h, t, v, a.vd)
+    add_means(mut o, v, a.mean)
+    for i in 0..t {
+        let r = vg[(i * 3 + 2) * vdim..(i * 3 + 3) * vdim]
+        for c in 0..vdim { o[i * vdim + c] = o[i * vdim + c] * sigmoid(r[c]) }
+    }
+    add(mut x, a.out.apply(o, t))
+}
+
+/// A convolution over the past, by channel, and what comes after it.
+struct Past { inp: Linear, w: Vec<f32>, mean: Vec<f32>, out: Linear, k: u64, ff: Feed }
+
+fn Past.add_to(p: Past, mut x: [f32], t: u64) {
+    let d = p.mean.len()
+    let xs = x.to_vec()
+    for i in 0..xs.len() { xs[i] = xs[i] * 3.0 }
+    let z = p.inp.apply(xs, t)
+    let v = Vec.filled<f32>(t * d, 0.0)
+    for i in 0..t { for c in 0..d { v[i * d + c] = z[i * 2 * d + c] } }
+    let h = Vec.filled<f32>(t * d, 0.0)
+    for i in 0..t { for j in 0..p.k { if i + j + 1 >= p.k { add_times(mut h, i * d, p.w, j * d, v, (i + j + 1 - p.k) * d, d) } } }
+    add_means(mut h, v, p.mean)
+    for i in 0..t {
+        let r = z[(i * 2 + 1) * d..(i * 2 + 2) * d]
+        for c in 0..d { h[i * d + c] = h[i * d + c] * sigmoid(r[c]) }
+    }
+    silu(mut h)
+    add(mut x, p.out.apply(h, t))
+    p.ff.silu_to(mut x, t)
+}
+
+struct ZapLayer { ff: Feed, look: Look, past: Option<Past>, norm: Running }
+
+struct ZapStack { ds: u64, d: u64, down: Linear, up: Linear, scale: f32, keep: Vec<f32>, layers: Vec<ZapLayer> }
+
+/// x is t rows of d0; this stack sees each `ds` of them as one.
+fn ZapStack.add_to(s: ZapStack, mut x: [f32], rows: u64) {
+    let t = rows / s.ds
+    let y = s.down.apply(x, t)
+    let sum = Vec.filled<f32>(t * s.d, 0.0)
+    for i in 0..t * s.d {
+        sum[i] = s.keep[0] * y[i]
+        y[i] = y[i] * s.scale
+    }
+    let basis = Packed.rows(tones(t), 2 * t - 1, 2 * FREQS, 2 * FREQS, 0)
+    for l in 0..s.layers.len() {
+        s.layers[l].forward(mut y, t, basis)
+        add_scaled(mut sum, 0, s.keep[l + 1], y, 0, t * s.d)
+    }
+    add(mut x, s.up.apply(sum, t))
+}
+
+fn ZapLayer.forward(l: ZapLayer, mut x: Vec<f32>, t: u64, tones: Packed) {
+    let orig = x.clone()
+    l.ff.silu_to(mut x, t)
+    l.look.add_to(mut x, orig, t, tones)
+    if l.past is .Some(p) { p.add_to(mut x, t) }
+    for i in 0..x.len() { x[i] = orig[i] + 0.25 * (x[i] - orig[i]) }
+    let d = x.len() / t
+    l.norm.apply(mut x, d)
+}
+
+struct Zapformer { front: Front, stacks: Vec<ZapStack>, norm: Rms, d0: u64, widest: u64, out_ds: u64 }
+
+fn Zapformer.load(t: Tensors) -> Zapformer fails { Bad } {
+    let d0 = t.setting("encoder_dim.0", 4, 4096)?
+    let out_ds = if t.settings.contains("output_downsampling_factor") { t.setting("output_downsampling_factor", 1, 16)? } else { 2 }
+    let stacks: Vec<ZapStack> = []
+    let widest: u64 = 1
+    for s in 0..t.setting("n_stacks", 1, 16)? {
+        let d = t.setting("encoder_dim.$s", 4, 4096)?
+        let ds = t.setting("downsampling_factor.$s", 1, 64)?
+        let h = t.setting("num_heads.$s", 1, 64)?
+        let qd = t.setting("query_head_dim.$s", 1, 1024)?
+        let vd = t.setting("value_head_dim.$s", 1, 1024)?
+        let pd = t.setting("pos_head_dim.$s", 1, 1024)?
+        let k = t.setting("cnn_module_kernel.$s", 0, 255)?
+        let base = "encoder.encoders.$s"
+        let layers: Vec<ZapLayer> = []
+        for l in 0..t.setting("num_encoder_layers.$s", 1, 64)? {
+            let p = "$base.layers.$l"
+            let past: Option<Past> = .None
+            if k > 0 {
+                past = .Some(Past {
+                    inp: t.linear("$p.conv_module.in_proj", true, 2 * d, d)?
+                    w: transpose(t.vec("$p.conv_module.depthwise_conv.weight", d * k)?, d, k)
+                    mean: t.vec("$p.conv_module.weighted_mean.weights", d)?
+                    out: t.linear("$p.conv_module.out_proj", true, d, d)?
+                    k
+                    ff: Feed.load(t, "$p.feed_forward2", d)?
+                })
+            }
+            layers.push(ZapLayer {
+                ff: Feed.load(t, "$p.feed_forward1", d)?
+                look: Look {
+                    norm: Rms.load(t, "$p.self_attn.in_norm")?
+                    qkp: t.linear("$p.self_attn.qkp_in_proj", true, h * (2 * qd + pd), d)?
+                    place: t.vec("$p.self_attn.rel_pos.weight", h * pd * 2 * FREQS)?
+                    vg: t.linear("$p.self_attn.vg_in_proj", true, 3 * h * vd, d)?
+                    mean: t.vec("$p.self_attn.weighted_mean.weights", h * vd)?
+                    out: t.linear("$p.self_attn.out_proj", true, d, h * vd)?
+                    heads: h
+                    qd
+                    pd
+                    vd
+                }
+                past: move past
+                norm: Running.load(t, "$p.norm")?
+            })
+        }
+        let w = t.vec("$base.proj.weight", d * d0 * ds)?
+        widest = std.num.max(widest, ds)
+        stacks.push(ZapStack {
+            ds
+            d
+            down: Linear.new(w, d, d0 * ds, [])
+            up: Linear.new(transpose(w, d, d0 * ds), d0 * ds, d, [])
+            scale: t.vec("$base.input_scale", 1)?[0]
+            keep: t.vec("$base.residual_scales", layers.len() + 1)?
+            layers: move layers
+        })
+    }
+    if widest % out_ds != 0 { fail Bad { why: "model file: the stacks do not fit the output" } }
+    Zapformer { front: Front.load(t, d0, ["0", "3", "5"], 16, 64, .None)?, stacks: move stacks, norm: Rms.load(t, "encoder.out_norm")?, d0, widest, out_ds }
+}
+
+fn Zapformer.apply(z: Zapformer, x: [f32], t: u64, lang: [f32]) -> Vec<f32> {
+    let n = front_frames(t)
+    let d = z.d0
+    let e = z.front.apply(x, t)
+    for i in 0..n { for c in 0..d { e[i * d + c] += lang[c] } }
+    // The last frame again, until all stacks can divide them.
+    let rows = (n + z.widest - 1) / z.widest * z.widest
+    for i in n..rows { for c in 0..d { e.push(e[(n - 1) * d + c]) } }
+    for s in z.stacks { s.add_to(mut e, rows) }
+    e.truncate((n + z.out_ds - 1) / z.out_ds * z.out_ds * d)
+    z.norm.apply(mut e, z.out_ds * d)
+    e
+}

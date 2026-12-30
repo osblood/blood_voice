@@ -1,0 +1,199 @@
+/// Is there speech? Silero VAD (version 5 or 6), for each 512 samples: a Fourier transform as a convolution, 4 convolutions,
+/// an LSTM, and one number between 0 and 1. Its weights come straight out of the ONNX file.
+namespace asr
+
+const CHUNK: u64 = 512
+const BEFORE: u64 = 64
+const H: u64 = 128
+
+/// The tensors of f32 in an ONNX file, by name: those of the graph, of its constants, and of the graphs in its nodes.
+struct Onnx { tensors: Map<str, Vec<f32>> }
+
+fn no_onnx() -> Bad { Bad { why: "silero_vad.onnx: truncated or not ONNX" } }
+
+fn varint(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if at >= b.len() { fail no_onnx() }
+        let c = b[at].to_u64()
+        at += 1
+        v |= (c & 0x7f) << shift
+        if c & 0x80 == 0 { return v }
+        shift += 7
+    }
+    fail no_onnx()
+}
+
+/// A field of a protobuf message: its number, and where its bytes are (none for a plain number).
+@derive(Copy)
+struct Field { num: u64, from: u64 = 0, to: u64 = 0, value: u64 = 0 }
+
+fn next_field(b: [u8], mut at: u64) -> Field fails { Bad } {
+    let key = varint(b, mut at)?
+    let num = key >> 3
+    let f = match key & 7 {
+        0 => Field { num, value: varint(b, mut at)? }
+        1 => {
+            at += 8
+            Field { num, from: at - 8, to: at }
+        }
+        2 => {
+            let n = varint(b, mut at)?
+            if n > b.len() { fail no_onnx() }
+            at += n
+            Field { num, from: at - n, to: at }
+        }
+        5 => {
+            at += 4
+            Field { num, from: at - 4, to: at }
+        }
+        _ => fail no_onnx()
+    }
+    if at > b.len() { fail no_onnx() }
+    f
+}
+
+/// A tensor: its name (8), its type (2; 1 is f32), and its values, as bytes (9) or as numbers (4).
+fn tensor(b: [u8]) -> (str, Vec<f32>) fails { Bad } {
+    let at: u64 = 0
+    let kind: u64 = 0
+    let name = ""
+    let v: Vec<f32> = []
+    while at < b.len() {
+        let f = next_field(b, mut at)?
+        match f.num {
+            2 => kind = f.value
+            4 | 9 => for i in 0..(f.to - f.from) / 4 { v.push(f32_at(b, f.from + i * 4)) }
+            8 => name = std.text.from_utf8_lossy(b[f.from..f.to])
+            _ => {}
+        }
+    }
+    if kind != 1 { v.clear() }
+    (move name, move v)
+}
+
+fn Onnx.graph(mut o: Onnx, b: [u8], depth: u64) fails { Bad } {
+    if depth > 8 { fail no_onnx() }
+    let at: u64 = 0
+    while at < b.len() {
+        let f = next_field(b, mut at)?
+        let part = b[f.from..f.to]
+        if f.num == 5 {
+            let (name, v) = tensor(part)?
+            o.tensors.insert(move name, move v)
+        }
+        if f.num == 1 { o.node(part, depth)? }
+    }
+}
+
+/// A node: its output (2), and the tensor (5) or the graph (6) in each of its attributes (5).
+fn Onnx.node(mut o: Onnx, b: [u8], depth: u64) fails { Bad } {
+    let at: u64 = 0
+    let output = ""
+    while at < b.len() {
+        let f = next_field(b, mut at)?
+        let part = b[f.from..f.to]
+        if f.num == 2 && output == "" { output = std.text.from_utf8_lossy(part) }
+        if f.num != 5 { continue }
+        let in_part: u64 = 0
+        while in_part < part.len() {
+            let a = next_field(part, mut in_part)?
+            if a.num == 5 && a.to > a.from {
+                let (_, v) = tensor(part[a.from..a.to])?
+                o.tensors.insert(output.clone(), move v)
+            }
+            if a.num == 6 && a.to > a.from { o.graph(part[a.from..a.to], depth + 1)? }
+        }
+    }
+}
+
+struct Conv3 { l: Linear, stride: u64 }
+
+pub struct Vad { basis: Linear, convs: Vec<Conv3>, ih: Linear, hh: Linear, out: Vec<f32>, out_b: f32 }
+
+/// What the VAD remembers of a sound.
+struct Heard { h: Vec<f32>, c: Vec<f32>, before: Vec<f32> }
+
+fn Heard.new() -> Heard { Heard { h: Vec.filled<f32>(H, 0.0), c: Vec.filled<f32>(H, 0.0), before: Vec.filled<f32>(BEFORE, 0.0) } }
+
+fn Vad.parse(b: [u8]) -> Vad fails { Bad } {
+    let o = Onnx { tensors: Map.new() }
+    let at: u64 = 0
+    while at < b.len() {
+        let f = next_field(b, mut at)?
+        if f.num == 7 { o.graph(b[f.from..f.to], 0)? }
+    }
+    let pre = if o.tensors.contains("16k/stft.forward_basis_buffer") { "16k/" } else { "If_0_then_branch__Inline_0__" }
+    let convs: Vec<Conv3> = []
+    let shapes: [(u64, u64, u64); 4] = [(129, 128, 1), (128, 64, 2), (64, 64, 2), (64, 128, 1)]
+    for i in 0..4 {
+        let (cin, cout, stride) = shapes[i]
+        let w = o.want("${pre}encoder.$i.reparam_conv.weight", cout * cin * 3)?
+        convs.push(Conv3 { l: Linear.new(w, cout, cin * 3, o.want("${pre}encoder.$i.reparam_conv.bias", cout)?), stride })
+    }
+    let bias = o.want("${pre}decoder.rnn.bias_ih", 4 * H)?
+    add(mut bias, o.want("${pre}decoder.rnn.bias_hh", 4 * H)?)
+    Vad {
+        basis: Linear.new(o.want("${pre}stft.forward_basis_buffer", 258 * 256)?, 258, 256, [])
+        convs: move convs
+        ih: Linear.new(o.want("${pre}decoder.rnn.weight_ih", 4 * H * H)?, 4 * H, H, move bias)
+        hh: Linear.new(o.want("${pre}decoder.rnn.weight_hh", 4 * H * H)?, 4 * H, H, [])
+        out: o.want("${pre}decoder.decoder.2.weight", H)?
+        out_b: o.want("${pre}decoder.decoder.2.bias", 1)?[0]
+    }
+}
+
+fn Onnx.want(o: Onnx, name: str, n: u64) -> Vec<f32> fails { Bad } {
+    let .Some(v) = o.tensors.lookup(name) else { fail Bad { why: "silero_vad.onnx: $name is missing (version 5 or 6 expected)" } }
+    if v.len() != n { fail Bad { why: "silero_vad.onnx: $name has an unexpected size" } }
+    v
+}
+
+/// The probability of speech in the next 512 samples.
+fn Vad.chunk(v: Vad, mut s: Heard, x: [f32]) -> f32 {
+    // 64 samples of before, these, and 64 more as a mirror.
+    let n = BEFORE + CHUNK
+    let a = Vec.filled<f32>(n + 64, 0.0)
+    for i in 0..BEFORE { a[i] = s.before[i] }
+    for i in 0..CHUNK { a[BEFORE + i] = x[i] }
+    for i in 0..64u64 { a[n + i] = a[n - 2 - i] }
+    for i in 0..BEFORE { s.before[i] = x[CHUNK - BEFORE + i] }
+    let t = (a.len() - 256) / 128 + 1
+    let win = Vec.filled<f32>(t * 256, 0.0)
+    for i in 0..t { for j in 0..256u64 { win[i * 256 + j] = a[i * 128 + j] } }
+    let spec = v.basis.apply(win, t)
+    let ch: u64 = 129
+    let h = Vec.filled<f32>(t * ch, 0.0)
+    for i in 0..t {
+        for k in 0..ch {
+            let re = spec[i * 258 + k]
+            let im = spec[i * 258 + ch + k]
+            h[i * ch + k] = std.f32.sqrt(re * re + im * im)
+        }
+    }
+    for c in v.convs {
+        let to = (t - 1) / c.stride + 1
+        let col = Vec.filled<f32>(to * ch * 3, 0.0)
+        for i in 0..to {
+            for j in 0..3u64 {
+                let src = i * c.stride + j
+                if src < 1 || src > t { continue }
+                for k in 0..ch { col[i * ch * 3 + k * 3 + j] = h[(src - 1) * ch + k] }
+            }
+        }
+        h = c.l.apply(col, to)
+        for i in 0..h.len() { h[i] = std.f32.max(h[i], 0.0) }
+        t = to
+        ch = c.l.n()
+    }
+    let g = v.ih.apply(h, 1)
+    add(mut g, v.hh.apply(s.h, 1))
+    let z = v.out_b
+    for j in 0..H {
+        s.c[j] = sigmoid(g[H + j]) * s.c[j] + sigmoid(g[j]) * tanh(g[2 * H + j])
+        s.h[j] = sigmoid(g[3 * H + j]) * tanh(s.c[j])
+        z += std.f32.max(s.h[j], 0.0) * v.out[j]
+    }
+    sigmoid(z)
+}

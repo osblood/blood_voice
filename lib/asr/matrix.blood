@@ -1,0 +1,244 @@
+/// Matrix product and the functions of a network, on f32.
+///
+/// Weights lie in panels of 16 outputs. A step of the inner loop takes one input of each of 4 rows, and adds it, times
+/// 16 weights that lie side by side, to 4 x 16 sums: no sum over a register, and all in registers.
+namespace asr
+
+/// Outputs in a panel.
+const NR: u64 = 16
+
+struct Packed { n: u64, k: u64, data: Vec<f32> }
+
+fn panels(n: u64) -> u64 { (n + NR - 1) / NR }
+
+/// From n rows of k weights each. Row j starts at `from + j * stride`, and has the weights of output j.
+fn Packed.rows(b: [f32], n: u64, k: u64, stride: u64, from: u64) -> Packed {
+    let data = Vec.filled<f32>(panels(n) * k * NR, 0.0)
+    {
+        let d = data.slice_mut(0, data.len())
+        for j in 0..n {
+            let base = j / NR * k * NR + j % NR
+            let row = b[from + j * stride..from + j * stride + k]
+            for p in 0..k { d[base + p * NR] = row[p] }
+        }
+    }
+    Packed { n, k, data: move data }
+}
+
+/// From k rows of n weights each: the weights of output j are column j.
+fn Packed.cols(b: [f32], k: u64, n: u64, stride: u64, from: u64) -> Packed {
+    let data = Vec.filled<f32>(panels(n) * k * NR, 0.0)
+    for p in 0..k {
+        for j in 0..n { data[(j / NR * k + p) * NR + j % NR] = b[from + p * stride + j] }
+    }
+    Packed { n, k, data: move data }
+}
+
+/// R rows of `a` (k each, from `at`) times one panel, plus `init`, into `sum`: 16 values for each row.
+@inline(always)
+fn four(a: [f32], at: u64, k: u64, w: [f32], init: [f32], mut sum: [f32]) {
+    let a0 = a[at..at + k]
+    let a1 = a[at + k..at + 2 * k]
+    let a2 = a[at + 2 * k..at + 3 * k]
+    let a3 = a[at + 3 * k..at + 4 * k]
+    let i0 = std.simd.f32x8.load_slice(init, 0)
+    let i1 = std.simd.f32x8.load_slice(init, 8)
+    let s00 = i0
+    let s01 = i1
+    let s10 = i0
+    let s11 = i1
+    let s20 = i0
+    let s21 = i1
+    let s30 = i0
+    let s31 = i1
+    for p in 0..k {
+        let w0 = std.simd.f32x8.load_slice(w, p * NR)
+        let w1 = std.simd.f32x8.load_slice(w, p * NR + 8)
+        let x0 = std.simd.f32x8.splat(a0[p])
+        s00 = std.simd.f32x8.fma(x0, w0, s00)
+        s01 = std.simd.f32x8.fma(x0, w1, s01)
+        let x1 = std.simd.f32x8.splat(a1[p])
+        s10 = std.simd.f32x8.fma(x1, w0, s10)
+        s11 = std.simd.f32x8.fma(x1, w1, s11)
+        let x2 = std.simd.f32x8.splat(a2[p])
+        s20 = std.simd.f32x8.fma(x2, w0, s20)
+        s21 = std.simd.f32x8.fma(x2, w1, s21)
+        let x3 = std.simd.f32x8.splat(a3[p])
+        s30 = std.simd.f32x8.fma(x3, w0, s30)
+        s31 = std.simd.f32x8.fma(x3, w1, s31)
+    }
+    std.simd.f32x8.store_slice(s00, mut sum, 0)
+    std.simd.f32x8.store_slice(s01, mut sum, 8)
+    std.simd.f32x8.store_slice(s10, mut sum, 16)
+    std.simd.f32x8.store_slice(s11, mut sum, 24)
+    std.simd.f32x8.store_slice(s20, mut sum, 32)
+    std.simd.f32x8.store_slice(s21, mut sum, 40)
+    std.simd.f32x8.store_slice(s30, mut sum, 48)
+    std.simd.f32x8.store_slice(s31, mut sum, 56)
+}
+
+@inline(always)
+fn one(a: [f32], at: u64, k: u64, w: [f32], init: [f32], mut sum: [f32]) {
+    let row = a[at..at + k]
+    let s0 = std.simd.f32x8.load_slice(init, 0)
+    let s1 = std.simd.f32x8.load_slice(init, 8)
+    for p in 0..k {
+        let x = std.simd.f32x8.splat(row[p])
+        s0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(w, p * NR), s0)
+        s1 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(w, p * NR + 8), s1)
+    }
+    std.simd.f32x8.store_slice(s0, mut sum, 0)
+    std.simd.f32x8.store_slice(s1, mut sum, 8)
+}
+
+/// Rows worked on together, so that they stay in the cache while the panels pass.
+const BLOCK: u64 = 64
+
+/// m rows of `a` (w.k each) times the weights, plus `bias` when it is not empty: m rows of w.n.
+fn product(a: [f32], m: u64, w: Packed, bias: [f32]) -> Vec<f32> {
+    let n = w.n
+    let k = w.k
+    let out = Vec.filled<f32>(m * n, 0.0)
+    if m == 0 { return out }
+    let sum: [f32; 64] = [0.0; 64]
+    let o = out.slice_mut(0, m * n)
+    let top: u64 = 0
+    while top < m {
+        let end = std.num.min(top + BLOCK, m)
+        for jp in 0..panels(n) {
+            let panel = w.data[jp * k * NR..(jp + 1) * k * NR]
+            let j0 = jp * NR
+            let cols = std.num.min(NR, n - j0)
+            let init: [f32; 16] = [0.0; 16]
+            if bias.len() > 0 { for l in 0..cols { init[l] = bias[j0 + l] } }
+            let i = top
+            while i < end {
+                let rows: u64 = if end - i >= 4 { 4 } else { 1 }
+                if rows == 4 { four(a, i * k, k, panel, init, mut sum) } else { one(a, i * k, k, panel, init, mut sum) }
+                for r in 0..rows {
+                    let at = (i + r) * n + j0
+                    for l in 0..cols { o[at + l] = sum[r * NR + l] }
+                }
+                i += rows
+            }
+        }
+        top = end
+    }
+    out
+}
+
+/// A layer of a network: x W + b.
+struct Linear { w: Packed, b: Vec<f32> }
+
+fn Linear.new(w: [f32], n: u64, k: u64, move b: Vec<f32>) -> Linear { Linear { w: Packed.rows(w, n, k, k, 0), b: move b } }
+
+fn Linear.n(l: Linear) -> u64 { l.w.n }
+
+fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> { product(x, m, l.w, l.b) }
+
+/// e^x, as 2^i times a polynomial (off by at most 1 in 10,000, as in tinyasr). No branches, so that a loop over it becomes SIMD.
+@inline(always) @overflow(wrap)
+fn exp(x: f32) -> f32 {
+    let t = std.f32.min(std.f32.max(x * 1.4426950408889634, -126.0), 126.0)
+    let i = std.f32.floor(t)
+    let f = t - i
+    let p = 1.0 + f * (0.6931472 + f * (0.2402265 + f * (0.05550411 + f * (0.009618129 + f * 0.001333355))))
+    std.f32.from_bits((i.to_i32() + 127).to_u32() << 23) * p
+}
+
+/// ln x, for x > 0 and not tiny. No branches either.
+@inline(always) @overflow(wrap)
+fn ln(x: f32) -> f32 {
+    let b = std.f32.to_bits(x)
+    let e = (b - 0x3f3504f3u32).to_i32() >> 23
+    let m = std.f32.from_bits(b - (e.to_u32() << 23))
+    let s = (m - 1.0) / (m + 1.0)
+    let z = s * s
+    let p = 2.0 + z * (0.6666667 + z * (0.4 + z * (0.2857143 + z * (0.2222222 + z * 0.1818182))))
+    e.to_f32() * 0.6931471805599453 + s * p
+}
+
+@inline(always)
+fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp(-x)) }
+
+@inline(always)
+fn tanh(x: f32) -> f32 { 1.0 - 2.0 / (exp(2.0 * x) + 1.0) }
+
+/// softplus(x - shift) - 0.08 x - c, for each value.
+fn swoosh(mut x: [f32], shift: f32, c: f32) {
+    for i in 0..x.len() {
+        let y = x[i] - shift
+        x[i] = std.f32.max(y, 0.0) + ln(1.0 + exp(-std.f32.abs(y))) - 0.08 * x[i] - c
+    }
+}
+
+fn swoosh_l(mut x: [f32]) { swoosh(mut x, 4.0, 0.035) }
+
+fn swoosh_r(mut x: [f32]) { swoosh(mut x, 1.0, 0.3132617) }
+
+fn softmax(mut x: [f32]) {
+    let m = max_of(x)
+    let sum: f32 = 0.0
+    for i in 0..x.len() {
+        x[i] = exp(x[i] - m)
+        sum += x[i]
+    }
+    let inv = 1.0 / sum
+    for i in 0..x.len() { x[i] = x[i] * inv }
+}
+
+fn max_of(x: [f32]) -> f32 {
+    let m: f32 = -3.4e38
+    for v in x { if v > m { m = v } }
+    m
+}
+
+/// ln of the sum of e^x.
+fn log_sum(x: [f32]) -> f32 {
+    let m = max_of(x)
+    let sum: f32 = 0.0
+    for v in x { sum += exp(v - m) }
+    m + std.f32.ln(sum)
+}
+
+/// y += x, over the whole of both.
+fn add(mut y: [f32], x: [f32]) { for i in 0..y.len() { y[i] += x[i] } }
+
+/// y[at..] += w[wat..] * x[xat..], for d values.
+@inline(always)
+fn add_times(mut y: [f32], at: u64, w: [f32], wat: u64, x: [f32], xat: u64, d: u64) {
+    let whole = d / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let s = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, wat + i), std.simd.f32x8.load_slice(x, xat + i), std.simd.f32x8.load_slice(y, at + i))
+        std.simd.f32x8.store_slice(s, mut y, at + i)
+        i += 8
+    }
+    while i < d {
+        y[at + i] += w[wat + i] * x[xat + i]
+        i += 1
+    }
+}
+
+/// y[at..] += s * x[xat..], for d values.
+@inline(always)
+fn add_scaled(mut y: [f32], at: u64, s: f32, x: [f32], xat: u64, d: u64) {
+    let v = std.simd.f32x8.splat(s)
+    let whole = d / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(x, xat + i), std.simd.f32x8.load_slice(y, at + i)), mut y, at + i)
+        i += 8
+    }
+    while i < d {
+        y[at + i] += s * x[xat + i]
+        i += 1
+    }
+}
+
+/// Rows become columns.
+fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let t = Vec.filled<f32>(rows * cols, 0.0)
+    for r in 0..rows { for c in 0..cols { t[c * rows + r] = x[r * cols + c] } }
+    t
+}

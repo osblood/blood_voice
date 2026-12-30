@@ -1,0 +1,136 @@
+/// What listens and writes, beside the window, so that the window never waits.
+namespace hvoice
+
+/// What the window asks.
+enum Order { Listen { lang: str }, Read { path: str, lang: str }, Stop }
+
+/// What it hears back.
+enum News {
+    Loading
+    Listening
+    /// How loud it is now (0 to 1), and how much it has heard (s).
+    Level { level: f32, seconds: f64 }
+    /// Finished words, one piece of text.
+    Words { text: str, start: f64, end: f64 }
+    /// What is being said, and may still change.
+    Soon { text: str }
+    /// All is written: `ms` it took to write `seconds` of sound.
+    Done { seconds: f64, ms: u64 }
+    Problem { why: str }
+}
+
+fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
+
+fn since(start: u64) -> u64 { std.perf.now_ns() - start }
+
+fn text_of(ws: Vec<asr.Word>) -> str {
+    let out = ""
+    for w in ws {
+        if out != "" { out.push(" ") }
+        out.push(w.text)
+    }
+    out
+}
+
+/// Tells all that is ready.
+fn write_ready(mut t: asr.Transcription, m: asr.Models, news: std.sync.Channel<News>) {
+    while t.next(m) is .Some(ws) { tell(news, .Words { text: text_of(ws), start: ws[0].start, end: ws[ws.len() - 1].end }) }
+}
+
+/// Until the channel closes. The last models stay in memory.
+fn work(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, mic.Queue } {
+    let models: Option<asr.Models> = .None
+    let known = ""
+    let next: Option<Order> = .None
+    while true {
+        let order = if next is .Some(o) { o.clone() } else { orders.recv() catch { std.sync.ChannelClosed => return } }
+        next = .None
+        let lang = match order {
+            .Listen { lang } => lang.clone()
+            .Read { lang, .. } => lang.clone()
+            .Stop => continue
+        }
+        try {
+            if model_of(lang) != known {
+                tell(news, .Loading)
+                models = .None
+                known = ""
+                models = .Some(load_models(dir, lang)?)
+                known = model_of(lang)
+            }
+            let .Some(m) = models else { continue }
+            let t = asr.Transcription.new(m, lang)?
+            next = if order is .Read { path, .. } { read_file(path, mut t, m, orders, news)? } else { listen(mut t, m, orders, news)? }
+        } catch { asr.Bad { why } => tell(news, .Problem { why: why.clone() }) }
+    }
+}
+
+/// Writes a file. Another order ends it, and is given back.
+fn read_file(path: str, mut t: asr.Transcription, m: asr.Models, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs } fails { asr.Bad } {
+    let sound = load_sound(path)?
+    let seconds = sound.len().to_f64() / asr.RATE.to_f64()
+    tell(news, .Level { level: 0.0, seconds })
+    let start = std.perf.now_ns()
+    t.push(sound)
+    t.finish()
+    while t.next(m) is .Some(ws) {
+        tell(news, .Words { text: text_of(ws), start: ws[0].start, end: ws[ws.len() - 1].end })
+        if orders.try_recv() is .Ok(o) {
+            tell(news, .Done { seconds: t.position(), ms: since(start) / 1_000_000 })
+            return .Some(o)
+        }
+    }
+    tell(news, .Done { seconds, ms: since(start) / 1_000_000 })
+    .None
+}
+
+/// Writes what the microphone hears, until there is another order.
+fn listen(mut t: asr.Transcription, m: asr.Models, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Clock, mic.Queue } fails { asr.Bad } {
+    let ear = mic.Mic.start() catch { mic.Silent { code } => fail asr.Bad { why: "The microphone does not start (code $code)" } }
+    tell(news, .Listening)
+    t.live(m)
+    let busy: u64 = 0
+    let heard: u64 = 0
+    let any = false
+    let warned = false
+    // The next look at what is being said: not before this moment, so that it never takes more than a third of the time.
+    let look_at = std.perf.now_ns()
+    let next: Option<Order> = .None
+    while next is .None {
+        next = match orders.recv_timeout(60_000_000) {
+            .Ok(o) => .Some(o)
+            .Err(e) => if e is .Closed { .Some(Order.Stop) } else { .None }
+        }
+        let x = ear.take()
+        if x.len() == 0 { continue }
+        let sum: f32 = 0.0
+        for v in x { sum += v * v }
+        if sum > 0.0 { any = true }
+        heard += x.len()
+        let seconds = heard.to_f64() / asr.RATE.to_f64()
+        // From -60 dB to 0.
+        let db = 10.0 * std.f32.ln(sum / x.len().to_f32() + 1.0e-10) / 2.302585
+        tell(news, .Level { level: std.f32.min(std.f32.max((db + 60.0) / 60.0, 0.0), 1.0), seconds })
+        if !any && !warned && seconds > 2.0 {
+            warned = true
+            tell(news, .Problem { why: "The microphone gives only silence. Allow it for this program in System Settings, Privacy & Security, Microphone." })
+        }
+        t.push(x)
+        let start = std.perf.now_ns()
+        write_ready(mut t, m, news)
+        if start >= look_at {
+            tell(news, .Soon { text: t.preview(m) })
+            look_at = std.perf.now_ns() + std.num.max(300_000_000, 2 * since(start))
+        }
+        busy += since(start)
+    }
+    let rest = ear.take()
+    ear.stop()
+    let start = std.perf.now_ns()
+    heard += rest.len()
+    t.push(rest)
+    t.finish()
+    write_ready(mut t, m, news)
+    tell(news, .Done { seconds: heard.to_f64() / asr.RATE.to_f64(), ms: (busy + since(start)) / 1_000_000 })
+    next
+}

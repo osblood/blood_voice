@@ -1,0 +1,9 @@
+# hero_repo.toml — blood_voice
+
+name        = "blood_voice"
+display     = "Blood Voice"
+description = "Speech to text on your own computer, in a window and on the command line, written in Blood."
+status      = "construction"
+forge_org   = "blood_code"
+forge_repo  = "blood_voice"
+forge_repo_branch = "development"

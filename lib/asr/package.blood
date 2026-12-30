@@ -1,0 +1,2 @@
+/// `asr`: speech to text, a port of tinyasr (https://github.com/dkaraush/tinyasr) to Blood. No C, no other packages.
+Package { name: "asr" }

@@ -1,0 +1,148 @@
+/// Sound as a network sees it: 80 numbers every 10 ms, the energy in bands of tone (log-mel, as Kaldi makes them).
+/// A window of 25 ms, without its mean, pre-emphasis 0.97, bands from 20 to 7600 Hz. Frame i has its middle at sample 160 i + 80.
+namespace asr
+
+pub const RATE: u64 = 16_000
+const BINS: u64 = 80
+const WINDOW: u64 = 400
+const SHIFT: u64 = 160
+const FFT: u64 = 512
+const HALF: u64 = 256
+
+struct Mel { first: u64, w: Vec<f32> }
+
+struct Bank { window: Vec<f32>, mel: Vec<Mel>, cos: Vec<f32>, sin: Vec<f32> }
+
+fn mel(f: f64) -> f64 { 1127.0 * std.f64.ln(1.0 + f / 700.0) }
+
+fn Bank.new() -> Bank {
+    let pi: f64 = 3.141592653589793
+    let window: Vec<f32> = []
+    for i in 0..WINDOW { window.push(std.f64.pow(0.5 - 0.5 * std.f64.cos(2.0 * pi * i.to_f64() / 399.0), 0.85).to_f32()) }
+    let lo = mel(20.0)
+    let step = (mel(7600.0) - lo) / 81.0
+    let bands: Vec<Mel> = []
+    for b in 0..BINS {
+        let l = lo + b.to_f64() * step
+        let c = l + step
+        let r = c + step
+        let first: u64 = 0
+        let w: Vec<f32> = []
+        for i in 0..HALF {
+            let m = mel(i.to_f64() * 16000.0 / 512.0)
+            if m > l && m < r {
+                if w.is_empty() { first = i }
+                w.push((if m <= c { (m - l) / step } else { (r - m) / step }).to_f32())
+            }
+        }
+        bands.push(Mel { first, w: move w })
+    }
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    for k in 0..HALF {
+        let a = -2.0 * pi * k.to_f64() / 512.0
+        cos.push(std.f64.cos(a).to_f32())
+        sin.push(std.f64.sin(a).to_f32())
+    }
+    Bank { window: move window, mel: move bands, cos: move cos, sin: move sin }
+}
+
+/// How many frames `n` samples have.
+fn frames_of(n: u64) -> u64 { (n + SHIFT / 2) / SHIFT }
+
+/// The FFT of 256 complex numbers, in place.
+fn Bank.fft(b: Bank, mut re: [f32], mut im: [f32]) {
+    let j: u64 = 0
+    for i in 1..HALF {
+        let bit = HALF / 2
+        while j & bit != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j |= bit
+        if i < j {
+            let r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            let m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    let len: u64 = 2
+    while len <= HALF {
+        let step = FFT / len
+        let s: u64 = 0
+        while s < HALF {
+            for k in 0..len / 2 {
+                let c = b.cos[k * step]
+                let d = b.sin[k * step]
+                let p = s + k
+                let q = p + len / 2
+                let xr = re[q] * c - im[q] * d
+                let xi = re[q] * d + im[q] * c
+                re[q] = re[p] - xr
+                im[q] = im[p] - xi
+                re[p] += xr
+                im[p] += xi
+            }
+            s += len
+        }
+        len *= 2
+    }
+}
+
+/// All frames of `x`, 80 values each. What lies before the start or after the end is a mirror of what is beside it.
+fn Bank.frames(b: Bank, x: [f32]) -> Vec<f32> {
+    let t = frames_of(x.len())
+    let n = x.len().to_i64()
+    let out = Vec.filled<f32>(t * BINS, 0.0)
+    let w = Vec.filled<f32>(WINDOW, 0.0)
+    let re = Vec.filled<f32>(HALF, 0.0)
+    let im = Vec.filled<f32>(HALF, 0.0)
+    let pow = Vec.filled<f32>(HALF, 0.0)
+    for i in 0..t {
+        let start = (i * SHIFT).to_i64() + 80 - 200
+        let sum: f32 = 0.0
+        for j in 0..WINDOW {
+            let s = start + j.to_i64()
+            while s < 0 || s >= n { s = if s < 0 { -s - 1 } else { 2 * n - 1 - s } }
+            w[j] = x[s.to_u64()]
+            sum += w[j]
+        }
+        let mean = sum / 400.0
+        for j in 0..WINDOW { w[j] -= mean }
+        for back in 1..WINDOW {
+            let j = WINDOW - back
+            w[j] -= 0.97 * w[j - 1]
+        }
+        w[0] -= 0.97 * w[0]
+        // 512 real numbers as 256 complex ones: the even in re, the odd in im.
+        for k in 0..HALF {
+            let inside = k < WINDOW / 2
+            re[k] = if inside { w[2 * k] * b.window[2 * k] } else { 0.0 }
+            im[k] = if inside { w[2 * k + 1] * b.window[2 * k + 1] } else { 0.0 }
+        }
+        b.fft(mut re, mut im)
+        pow[0] = (re[0] + im[0]) * (re[0] + im[0])
+        for k in 1..HALF / 2 {
+            let q = HALF - k
+            let er = 0.5 * (re[k] + re[q])
+            let ei = 0.5 * (im[k] - im[q])
+            let or = 0.5 * (im[k] + im[q])
+            let oi = 0.5 * (re[q] - re[k])
+            let tr = or * b.cos[k] - oi * b.sin[k]
+            let ti = or * b.sin[k] + oi * b.cos[k]
+            pow[k] = (er + tr) * (er + tr) + (ei + ti) * (ei + ti)
+            pow[q] = (er - tr) * (er - tr) + (ti - ei) * (ti - ei)
+        }
+        pow[HALF / 2] = re[HALF / 2] * re[HALF / 2] + im[HALF / 2] * im[HALF / 2]
+        for m in 0..BINS {
+            let e: f32 = 0.0
+            let first = b.mel[m].first
+            for l in 0..b.mel[m].w.len() { e += b.mel[m].w[l] * pow[first + l] }
+            out[i * BINS + m] = std.f32.ln(std.f32.max(e, 1.1920929e-7))
+        }
+    }
+    out
+}

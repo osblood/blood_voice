@@ -1,0 +1,185 @@
+/// Tokens to words, and what makes them readable: ends of sentences, capitals, quotes in pairs, and times.
+namespace asr
+
+/// A word on its way out: when its first and its last token were written, and the last one with a letter or digit (s).
+struct W { w: str, t: f64, te: f64, tw: f64 }
+
+/// Starts a word, in a piece of the vocabulary.
+const SPACE: str = "▁"
+
+fn has_char(s: str, c: u32) -> bool {
+    for (_, x) in std.text.char_indices(s) { if x == c { return true } }
+    false
+}
+
+fn has_word_char(s: str) -> bool {
+    for (_, c) in std.text.char_indices(s) { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// The last character, or 0.
+fn last_char(s: str) -> u32 {
+    if s.len() == 0 { return 0 }
+    let c: u32 = std.text.decode_char(s, std.text.char_start_before(s, s.len())).c
+    c
+}
+
+fn without_last(s: str) -> str { s[0..std.text.char_start_before(s, s.len())].clone() }
+
+/// Punctuation goes with the word before it.
+fn words_of(pieces: Vec<str>, tokens: Vec<Token>) -> Vec<W> {
+    let out: Vec<W> = []
+    for k in tokens {
+        if k.id == DONE { continue }
+        let p = pieces[k.id.to_u64()].clone()
+        let t = k.frame.to_f64() * 0.04
+        let last = out.len()
+        if last == 0 || p.starts_with(SPACE) {
+            out.push(W { w: p.replace(SPACE, ""), t, te: t, tw: t })
+            continue
+        }
+        out[last - 1].w.push(p)
+        out[last - 1].te = t
+        if has_word_char(p) { out[last - 1].tw = t }
+    }
+    filled_only(out)
+}
+
+fn filled_only(ws: Vec<W>) -> Vec<W> {
+    let out: Vec<W> = []
+    for w in ws { if w.w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+/// Does it end a sentence? A quote may follow the mark.
+fn Lang.ends_with_mark(l: Lang, word: str) -> bool {
+    let c = last_char(word)
+    if c == '"' || c == '»' { c = last_char(without_last(word)) }
+    c != 0 && (has_char(".?!…។؟", c) || has_char(l.ends, c))
+}
+
+/// Without the marks after it that do not end a sentence.
+fn Lang.trimmed(l: Lang, word: str) -> str {
+    let w = word.clone()
+    while w.len() > 0 && (has_char(",;:—–-،؛", last_char(w)) || has_char(l.trim, last_char(w))) { w = without_last(w) }
+    w
+}
+
+/// May the sentence go on after this word? With no mark, or a plain full stop.
+fn Lang.open(l: Lang, word: str) -> bool { !l.ends_with_mark(word) || (word.ends_with(l.stop) && !word.ends_with("...")) }
+
+/// The last word of a sound that ends inside a sentence: with a full stop, or with "...".
+fn Lang.close(l: Lang, word: str, finished: bool) -> str {
+    let w = word.clone()
+    while w.len() > 0 && w.ends_with(l.stop) { w = without_last(w) }
+    let base = l.trimmed(w)
+    if finished { "$base${l.stop}" } else { "$base..." }
+}
+
+/// The marks « and » as the language writes them.
+fn Lang.show(l: Lang, word: str) -> str {
+    if l.quotes == "" || std.text.char_count(l.quotes) != 2 { return word.clone() }
+    let cut = std.text.decode_char(l.quotes, 0).len
+    word.replace("«", l.quotes[0..cut].clone()).replace("»", l.quotes[cut..].clone())
+}
+
+/// With a capital, unless it starts with a digit.
+fn cap(word: str) -> str {
+    let out = ""
+    let done = false
+    for (_, c) in std.text.char_indices(word) {
+        if !done && std.text.is_alphanumeric(c) {
+            done = true
+            if std.text.is_alphabetic(c) {
+                out.push_char(std.text.upper_char(c))
+                continue
+            }
+        }
+        out.push_char(c)
+    }
+    out
+}
+
+/// Only quotes in pairs. The model puts them in the right places, but often in the wrong direction: one before a word
+/// opens, one after it closes, and those without a partner go.
+fn pair_quotes(ws: Vec<W>) -> Vec<W> {
+    let out: Vec<W> = []
+    let open: Vec<u64> = []
+    for w in ws {
+        let first: Option<u64> = .None
+        let after: u64 = 0
+        for (i, c) in std.text.char_indices(w.w) {
+            if !std.text.is_alphanumeric(c) { continue }
+            if first is .None { first = .Some(i) }
+            after = i + 1
+        }
+        let start = first ?? 0
+        let text = ""
+        for (i, c) in std.text.char_indices(w.w) {
+            let quote = c == '«' || c == '»'
+            if !quote {
+                text.push_char(c)
+                continue
+            }
+            let opens = if i >= after { false } else if i < start { true } else { c == '«' }
+            if opens {
+                open.push(out.len())
+                text.push("«")
+            } else if open.len() > 0 {
+                open.truncate(open.len() - 1)
+                text.push("»")
+            }
+        }
+        out.push(W { w: move text, t: w.t, te: w.te, tw: w.tw })
+    }
+    for i in open {
+        let word = out[i].w.clone()
+        let at: Option<u64> = try word.rfind("«")
+        if at is .Some(k) {
+            let rest = word[0..k].clone()
+            rest.push(word[k + "«".len()..].clone())
+            out[i].w = move rest
+        }
+    }
+    filled_only(out)
+}
+
+/// The model writes a word this long after its sound (s).
+const LAG: f64 = 0.32
+
+/// The word comes from a sound that stopped at `t`, sooner than the model is late: its last token came early.
+fn W.heard_until(mut w: W, t: f64) { w.tw = std.f64.max(w.tw, t + LAG - 0.04) }
+
+fn frame_at(t: f64) -> i64 { std.f64.round(t / 0.04).to_i64() }
+
+/// First and last frame of each word. A word starts where the one before it ended, and frames without speech at both
+/// sides are not part of it. `flags`: is there speech, from frame `base` on.
+fn spans(ws: Vec<W>, from: f64, flags: Vec<bool>, base: u64) -> Vec<(f64, f64)> {
+    let silent = Vec.filled<bool>(flags.len(), false)
+    for i in 0..flags.len() { silent[i] = !flags[i] }
+    let a_of: Vec<i64> = []
+    let b_of: Vec<i64> = []
+    let before = frame_at(from)
+    for w in ws {
+        let a = std.num.max(frame_at(w.t - LAG), before)
+        let b = std.num.max(frame_at(std.f64.max(w.tw, w.t) + 0.04 - LAG), a + 1)
+        while b - a > 1 && quiet_at(silent, a, base) { a += 1 }
+        while b - a > 1 && quiet_at(silent, b - 1, base) { b -= 1 }
+        a_of.push(a)
+        b_of.push(b)
+        before = b
+    }
+    let out: Vec<(f64, f64)> = []
+    for i in 0..a_of.len() {
+        // Words with a short gap between them touch.
+        let end = if i + 1 < a_of.len() && a_of[i + 1] - b_of[i] <= 3 { a_of[i + 1] } else { b_of[i] }
+        out.push((a_of[i].to_f64() * 0.04, end.to_f64() * 0.04))
+    }
+    out
+}
+
+fn quiet_at(silent: Vec<bool>, frame: i64, base: u64) -> bool {
+    if frame < base.to_i64() { return false }
+    let i = frame.to_u64() - base
+    i < silent.len() && silent[i]
+}

@@ -1,0 +1,8 @@
+/// `mic`: the microphone of a Mac, as 16 kHz samples, through AudioToolbox. Calls the system from Blood, without C of our own.
+Package {
+    name: "mic"
+    ffi: .Some { value: Ffi {
+        symbols: ["AudioQueue*", "memcpy"]
+        macos: Link { frameworks: ["AudioToolbox", "CoreFoundation"] }
+    } }
+}

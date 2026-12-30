@@ -1,0 +1,13 @@
+blood_voice
+Copyright 2026 Incubaid NV, Belgium
+
+Licensed under the Apache License, Version 2.0: see LICENSE.
+
+Source: https://forge.ourworld.tf/blood_code/blood_voice
+
+lib/asr is a port to the language Blood of tinyasr, https://github.com/dkaraush/tinyasr,
+which is licensed under the Apache License, Version 2.0. It was rewritten: the code differs, the method is the same.
+
+The models are not in this repository. `make models` brings them from tinyasr (Apache License, Version 2.0; trained
+primarily on YODAS v3 of ESPnet, CC BY 3.0). The one that hears whether there is speech is Silero VAD,
+https://github.com/snakers4/silero-vad (MIT).

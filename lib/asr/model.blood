@@ -1,0 +1,511 @@
+/// The model as a whole: sound to tokens. What the encoder heard and the last two tokens give, for each frame, how
+/// likely each next token is; a search keeps the best few texts.
+namespace asr
+
+/// A piece of text: its number, the frame of 40 ms where it was written, and how sure the model was (a logarithm).
+@derive(Copy)
+struct Token { id: u32, frame: u64, logp: f32 }
+
+/// "The speaker has finished": not text.
+const DONE: u32 = 12
+
+/// How a language is written.
+pub struct Lang { code: str, stop: str, own: str, ends: str, trim: str, quotes: str }
+
+struct Joined { l: Linear, ids: Vec<u32> }
+
+/// Says from the last 2 seconds, and the last words, whether the speaker has finished.
+struct Head { e: Linear, pos: Vec<f32>, att: Linear, d: Linear, out0: Linear, out2: Linear }
+
+const HEAD_FRAMES: u64 = 50
+
+enum Ears { Zip { e: Encoder }, Zap { e: Zapformer } }
+
+/// A second convolution over the last tokens, in the newer models.
+struct Second { k: u64, w: Vec<f32>, b: Vec<f32>, inp: Linear, out: Linear, gate: f32 }
+
+pub struct Model {
+    ears: Ears
+    enc_d: u64
+    d0: u64
+    lang_vec: Vec<f32>
+    /// What the decoder adds for each language. Empty: nothing.
+    lang_dec: Vec<f32>
+    second: Option<Second>
+    /// For how many frames a token counts. None: always one.
+    lasts: Option<Linear>
+    emb: Vec<f32>
+    emb_d: u64
+    conv: Vec<f32>
+    context: u64
+    join_enc: Linear
+    join_dec: Linear
+    join_out: Vec<Joined>
+    head: Option<Head>
+    pieces: Vec<str>
+    langs: Vec<Lang>
+    vad_on: f32
+    vad_off: f32
+}
+
+fn Model.parse(move bytes: Vec<u8>) -> Model fails { Bad } {
+    let t = Tensors.parse(move bytes)?
+    if t.has("decoder.lstm.weight_ih_l0") { fail Bad { why: "a tinyasr model with an LSTM is not ported yet" } }
+    let zap = (t.texts.lookup("arch") ?? "") == "zapformer" || (t.settings.lookup("arch") ?? 0) == 1
+    let ears: Ears = if zap { .Zap { e: Zapformer.load(t)? } } else { .Zip { e: Encoder.load(t)? } }
+    let (d0, enc_d) = match ears { .Zip { e } => (e.stacks[0].d, e.d), .Zap { e } => (e.d0, e.d0 * e.out_ds) }
+    let langs = read_langs(t)?
+    let lang_vec = t.get("lang_embed.weight")?.v.clone()
+    if lang_vec.len() < langs.len() * d0 { fail Bad { why: "model file: lang_embed.weight is too small" } }
+    let emb = t.get("decoder.embedding.weight")?
+    let emb_d = emb.cols()
+    let context = t.setting("context", 1, 16)?
+    if emb_d == 0 || emb_d % 4 != 0 { fail Bad { why: "model file: decoder.embedding.weight has an unexpected shape" } }
+    let lang_dec: Vec<f32> = if t.has("lang_dec.weight") { t.get("lang_dec.weight")?.v.clone() } else { [] }
+    if lang_dec.len() > 0 && lang_dec.len() < langs.len() * emb_d { fail Bad { why: "model file: lang_dec.weight is too small" } }
+    let second: Option<Second> = .None
+    let k2 = if t.settings.contains("dec_conv2_k") { t.setting("dec_conv2_k", 0, 16)? } else { 0 }
+    if k2 > context { fail Bad { why: "model file: the decoder's second convolution is too wide" } }
+    if k2 > 1 {
+        second = .Some(Second {
+            k: k2
+            w: t.vec("decoder.conv2_dw.weight", emb_d * k2)?
+            b: t.vec("decoder.conv2_dw.bias", emb_d)?
+            inp: t.linear("decoder.conv2_in", true, emb_d, emb_d)?
+            out: t.linear("decoder.conv2_out", false, emb_d, emb_d / 2)?
+            gate: t.vec("decoder.conv2_gate.g", 1)?[0]
+        })
+    }
+    let conv = t.vec("decoder.conv.weight", emb_d * 4 * (if k2 > 1 { context + 1 - k2 } else { context }))?
+    let join_enc = t.linear("joiner.encoder_proj", true, 0, enc_d)?
+    let jd = join_enc.n()
+    let lasts: Option<Linear> = if t.has("joiner.duration_linear.weight") { .Some(t.linear("joiner.duration_linear", true, 0, jd)?) } else { .None }
+    let join_out = read_outputs(t, langs, jd, emb.dims[0])?
+    let vad_on = t.texts.lookup("vad_on") ?? "0.5"
+    let vad_off = t.texts.lookup("vad_off") ?? (if t.texts.contains("vad_on") { "${level(vad_on)? * 0.7}" } else { "0.35" })
+    let on = level(vad_on)?
+    let off = level(vad_off)?
+    if off > on { fail Bad { why: "model file: speech would stop at a higher level than it starts" } }
+    Model {
+        join_dec: t.linear("joiner.decoder_proj", true, jd, emb_d)?
+        head: Head.load(t, enc_d, emb_d)?
+        ears: move ears
+        enc_d
+        d0
+        lang_dec: move lang_dec
+        second: move second
+        lasts: move lasts
+        lang_vec: move lang_vec
+        emb: emb.v.clone()
+        emb_d
+        conv: move conv
+        context
+        join_enc: move join_enc
+        join_out: move join_out
+        pieces: t.pieces.clone()
+        langs: move langs
+        vad_on: on
+        vad_off: off
+    }
+}
+
+fn level(s: str) -> f32 fails { Bad } {
+    let v = std.num.parse_f32(s) catch { _ => fail Bad { why: "model file: $s is not a level" } }
+    if !(v >= 0.0 && v <= 1.0) { fail Bad { why: "model file: $s is not a level" } }
+    v
+}
+
+fn read_langs(t: Tensors) -> Vec<Lang> fails { Bad } {
+    let langs: Vec<Lang> = []
+    for k in 0..t.setting("n_langs", 1, 256)? {
+        let code = t.texts.lookup("lang.$k") ?? ""
+        let units = t.texts.lookup("lang.$k.units") ?? "word"
+        if code == "" { fail Bad { why: "model file: it does not name its languages (older than TZF3)" } }
+        if units != "word" || (t.settings.lookup("lang.$k.syllables") ?? 0) != 0 { fail Bad { why: "a language without spaces ($code) is not ported yet" } }
+        langs.push(Lang {
+            code: move code
+            stop: t.texts.lookup("lang.$k.full_stop") ?? "."
+            own: t.texts.lookup("lang.$k.own") ?? ""
+            ends: t.texts.lookup("lang.$k.ends") ?? ""
+            trim: t.texts.lookup("lang.$k.trim") ?? ""
+            quotes: t.texts.lookup("lang.$k.quotes") ?? ""
+        })
+    }
+    langs
+}
+
+/// For each language the tokens it may write: those of all, those of the first block (English), and its own.
+fn read_outputs(t: Tensors, langs: Vec<Lang>, jd: u64, embedded: u64) -> Vec<Joined> fails { Bad } {
+    let w = t.get("joiner.output_linear.weight")?
+    let vocab = w.dims[0]
+    let bias = t.vec("joiner.output_linear.bias", vocab)?
+    let shared = t.setting("shared", 0, 65536)?
+    let size = t.setting("lang_size", 0, 65536)?
+    if w.cols() != jd || shared + size == 0 || shared + langs.len() * size > vocab || vocab > embedded || vocab > t.pieces.len() {
+        fail Bad { why: "model file: the vocabulary has an unexpected shape" }
+    }
+    let first_for_all = (t.settings.lookup("first_block_all") ?? 1) != 0
+    let all: Vec<Joined> = []
+    for k in 0..langs.len() {
+        let ids: Vec<u32> = []
+        for i in 0..shared + langs.len() * size {
+            let block = if i < shared { k } else { (i - shared) / size }
+            if block != k && !(block == 0 && first_for_all) { continue }
+            // Not a piece with a letter that only another language has.
+            let foreign = false
+            for (_, c) in std.text.char_indices(t.pieces[i]) {
+                if has_char(langs[k].own, c) { continue }
+                for l in langs { if has_char(l.own, c) { foreign = true } }
+            }
+            if !foreign { ids.push(i.to_u32()) }
+        }
+        let rows: Vec<f32> = []
+        let b: Vec<f32> = []
+        for i in ids {
+            rows.append_copy(w.v.slice(i.to_u64() * jd, (i.to_u64() + 1) * jd))
+            b.push(bias[i.to_u64()])
+        }
+        if ids[0] != 0 { fail Bad { why: "model file: the first token is not the blank" } }
+        all.push(Joined { l: Linear.new(rows, ids.len(), jd, move b), ids: move ids })
+    }
+    all
+}
+
+/// x/2 (1 + erf(x / sqrt 2)), for each value.
+fn gelu(mut x: [f32]) {
+    for i in 0..x.len() { x[i] = 0.5 * x[i] * (1.0 + std.f32.erf(x[i] * 0.70710677)) }
+}
+
+fn Head.load(t: Tensors, enc_d: u64, dec_d: u64) -> Option<Head> fails { Bad } {
+    if !t.has("eou_head.e.0.weight") { return .None }
+    let e = t.linear("eou_head.e.0", true, 0, enc_d)?
+    let h = e.n()
+    let d = t.linear("eou_head.d.0", true, 0, dec_d)?
+    let out0 = t.linear("eou_head.out.0", true, 0, 2 * h + d.n())?
+    let out2 = t.linear("eou_head.out.2", true, 0, out0.n())?
+    let pos = t.vec("eou_head.pos", HEAD_FRAMES * h)?
+    let att = t.linear("eou_head.att", true, 1, h)?
+    .Some(Head { e: move e, pos: move pos, att: move att, d: move d, out0: move out0, out2: move out2 })
+}
+
+/// From the last `n` frames (at most 50) and what the decoder makes of the last tokens.
+fn Head.chance(p: Head, enc: [f32], n: u64, dec: [f32]) -> f32 {
+    let h = p.e.apply(enc, n)
+    gelu(mut h)
+    let d = p.e.n()
+    for i in 0..n * d { h[i] += p.pos[(HEAD_FRAMES - n) * d + i] }
+    let w = p.att.apply(h, n)
+    softmax(mut w)
+    let x = Vec.filled<f32>(2 * d, 0.0)
+    for i in 0..n { add_scaled(mut x, 0, w[i], h, i * d, d) }
+    for c in 0..d { x[d + c] = h[(n - 1) * d + c] }
+    let y = p.d.apply(dec, 1)
+    gelu(mut y)
+    x.append_copy(y)
+    let o = p.out0.apply(x, 1)
+    gelu(mut o)
+    sigmoid(p.out2.apply(o, 1)[0])
+}
+
+/// What the encoder makes of a sound: `t` frames of 40 ms. None when it is shorter than 0.16 s.
+struct Meaning { v: Vec<f32>, t: u64 }
+
+fn Model.listen(m: Model, bank: Bank, sound: [f32], lang: u64) -> Option<Meaning> {
+    let t = frames_of(sound.len())
+    if t < 16 { return .None }
+    let l = m.lang_vec[lang * m.d0..(lang + 1) * m.d0]
+    let x = bank.frames(sound)
+    let v = match m.ears { .Zip { e } => e.apply(x, t, l), .Zap { e } => e.apply(x, t, l) }
+    let n = v.len() / m.enc_d
+    .Some(Meaning { v: move v, t: n })
+}
+
+/// What the decoder makes of the last tokens. Before the first there are blanks.
+fn Model.recall(m: Model, tokens: Vec<Token>, skip: bool) -> Vec<f32> {
+    let d = m.emb_d
+    let last: Vec<u64> = []
+    let i = tokens.len()
+    while i > 0 && last.len() < m.context {
+        i -= 1
+        if !(skip && tokens[i].id == DONE) { last.push(tokens[i].id.to_u64()) }
+    }
+    while last.len() < m.context { last.push(0) }
+    // The oldest first.
+    let rows: Vec<u64> = []
+    for k in 0..m.context { rows.push(last[m.context - 1 - k]) }
+    let .Some(two) = m.second else { return m.four(rows) }
+    let first = m.context + 1 - two.k
+    let y: Vec<f32> = []
+    let deep = two.b.clone()
+    for i in 0..two.k {
+        y = m.four(rows.slice(i, i + first))
+        for o in 0..d { deep[o] += two.w[o * two.k + i] * y[o] }
+    }
+    let g = two.inp.apply(deep, 1)
+    let half = d / 2
+    let mid: Vec<f32> = []
+    for j in 0..half { mid.push(g[j] * g[half + j] * sigmoid(g[half + j])) }
+    add_scaled(mut y, 0, two.gate, two.out.apply(mid, 1), 0, d)
+    y
+}
+
+/// A convolution over tokens, in groups of four channels.
+fn Model.four(m: Model, rows: Vec<u64>) -> Vec<f32> {
+    let d = m.emb_d
+    let n = rows.len()
+    let y = Vec.filled<f32>(d, 0.0)
+    for o in 0..d {
+        let g = o / 4 * 4
+        let sum: f32 = 0.0
+        for c in 0..4u64 { for k in 0..n { sum += m.conv[(o * 4 + c) * n + k] * m.emb[rows[k] * d + g + c] } }
+        y[o] = std.f32.max(sum, 0.0)
+    }
+    y
+}
+
+/// What the joiner needs to know of the text so far.
+fn Model.after(m: Model, tokens: Vec<Token>, lang: u64) -> Vec<f32> {
+    let y = m.recall(tokens, false)
+    if m.lang_dec.len() > 0 { for c in 0..m.emb_d { y[c] += m.lang_dec[lang * m.emb_d + c] } }
+    m.join_dec.apply(y, 1)
+}
+
+/// The place of the largest, from `from` on.
+fn largest(x: [f32], from: u64) -> u64 {
+    let best = from
+    for i in from + 1..x.len() { if x[i] > x[best] { best = i } }
+    best
+}
+
+fn joint(enc: [f32], frame: u64, dec: [f32], mut out: Vec<f32>) {
+    let d = dec.len()
+    let e = enc[frame * d..(frame + 1) * d]
+    for c in 0..d { out.push(tanh(e[c] + dec[c])) }
+}
+
+/// The likeliest token at each step, up to 3 in a frame.
+fn Model.greedy(m: Model, e: Meaning, lang: u64) -> Vec<Token> {
+    let enc = m.join_enc.apply(e.v, e.t)
+    let dec = m.after([], lang)
+    let toks: Vec<Token> = []
+    for frame in 0..e.t {
+        for _ in 0..3 {
+            let h: Vec<f32> = []
+            joint(enc, frame, dec, mut h)
+            let logit = m.join_out[lang].l.apply(h, 1)
+            let best: u64 = 0
+            for i in 1..logit.len() { if logit[i] > logit[best] { best = i } }
+            let id = m.join_out[lang].ids[best]
+            if id == 0 { break }
+            toks.push(Token { id, frame, logp: logit[best] - log_sum(logit) })
+            dec = m.after(toks, lang)
+        }
+    }
+    toks
+}
+
+/// A text so far, and how likely it is.
+struct Guess { toks: Vec<Token>, dec: Vec<f32>, logp: f32 }
+
+/// A guess with one token more (or, with token 0, as it is).
+@derive(Copy)
+struct Next { score: f32, guess: u64, token: u64, logp: f32 }
+
+fn same(a: Vec<Token>, b: Vec<Token>) -> bool {
+    if a.len() != b.len() { return false }
+    for back in 0..a.len() {
+        let i = a.len() - 1 - back
+        if a[i].id != b[i].id { return false }
+    }
+    true
+}
+
+/// Keeps the `width` likeliest texts at each frame. Two ways to the same text count together.
+fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
+    let enc = m.join_enc.apply(e.v, e.t)
+    let out = m.join_out[lang].l.n()
+    let guesses: Vec<Guess> = []
+    guesses.push(Guess { toks: [], dec: m.after([], lang), logp: 0.0 })
+    for frame in 0..e.t {
+        let h: Vec<f32> = []
+        for g in guesses { joint(enc, frame, g.dec, mut h) }
+        let logits = m.join_out[lang].l.apply(h, guesses.len())
+        let top: Vec<Next> = []
+        for g in 0..guesses.len() {
+            let row = logits[g * out..(g + 1) * out]
+            let sum = log_sum(row)
+            let base = guesses[g].logp
+            for k in 0..out {
+                let score = base + row[k] - sum
+                if top.len() == width && !(score > top[width - 1].score) { continue }
+                top.push(Next { score, guess: g, token: k, logp: row[k] - sum })
+                let i = top.len() - 1
+                while i > 0 && top[i].score > top[i - 1].score {
+                    top.swap(i, i - 1)
+                    i -= 1
+                }
+                if top.len() > width { top.truncate(width) }
+            }
+        }
+        let next: Vec<Guess> = []
+        for n in top {
+            let id = m.join_out[lang].ids[n.token]
+            let toks = guesses[n.guess].toks.clone()
+            if id != 0 { toks.push(Token { id, frame, logp: n.logp }) }
+            let known = false
+            for i in 0..next.len() {
+                if !known && same(next[i].toks, toks) {
+                    let a = std.f32.max(next[i].logp, n.score)
+                    let b = std.f32.min(next[i].logp, n.score)
+                    next[i].logp = a + std.f32.ln(1.0 + exp(b - a))
+                    known = true
+                }
+            }
+            if known { continue }
+            let dec = if id == 0 { guesses[n.guess].dec.clone() } else { m.after(toks, lang) }
+            next.push(Guess { toks: move toks, dec: move dec, logp: n.score })
+        }
+        guesses = move next
+    }
+    let best: u64 = 0
+    for i in 1..guesses.len() { if guesses[i].logp >= guesses[best].logp { best = i } }
+    guesses[best].toks.clone()
+}
+
+/// Tokens without duration, one after another in a frame, before it goes on anyway.
+const MANY: u64 = 5
+
+/// `greedy` for a model that says how many frames each token lasts.
+fn Model.greedy_long(m: Model, lasts: Linear, e: Meaning, lang: u64) -> Vec<Token> {
+    let enc = m.join_enc.apply(e.v, e.t)
+    let dec = m.after([], lang)
+    let toks: Vec<Token> = []
+    let frame: u64 = 0
+    let run: u64 = 0
+    while frame < e.t {
+        let h: Vec<f32> = []
+        joint(enc, frame, dec, mut h)
+        let logit = m.join_out[lang].l.apply(h, 1)
+        let long = lasts.apply(h, 1)
+        let best = largest(logit, 0)
+        let id = m.join_out[lang].ids[best]
+        if id == 0 {
+            frame += largest(long, 1)
+            run = 0
+            continue
+        }
+        toks.push(Token { id, frame, logp: logit[best] - log_sum(logit) })
+        dec = m.after(toks, lang)
+        let d = largest(long, 0)
+        run = if d == 0 { run + 1 } else { 0 }
+        if run >= MANY {
+            d = 1
+            run = 0
+        }
+        frame += d
+    }
+    toks
+}
+
+/// Puts a guess in the list, or adds its chance to the same text that is there.
+fn join_guess(mut list: Vec<Guess>, move g: Guess) {
+    for i in 0..list.len() {
+        if same(list[i].toks, g.toks) {
+            let a = std.f32.max(list[i].logp, g.logp)
+            let b = std.f32.min(list[i].logp, g.logp)
+            list[i].logp = a + std.f32.ln(1.0 + exp(b - a))
+            return
+        }
+    }
+    list.push(move g)
+}
+
+/// Puts `n` in the list of the best `width`, the best first.
+fn keep_best(mut top: Vec<Next>, n: Next, width: u64) {
+    if top.len() == width && !(n.score > top[width - 1].score) { return }
+    top.push(n)
+    let i = top.len() - 1
+    while i > 0 && top[i].score > top[i - 1].score {
+        top.swap(i, i - 1)
+        i -= 1
+    }
+    top.truncate(width)
+}
+
+/// `beam` for a model that says how many frames each token lasts: guesses wait at the frame where they go on.
+fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
+    let enc = m.join_enc.apply(e.v, e.t)
+    let out = m.join_out[lang].l.n()
+    let long_n = lasts.n()
+    let waiting: Vec<Vec<Guess>> = []
+    // One more than there are frames: that is the end.
+    for _ in 0..e.t + 1 { waiting.push([]) }
+    waiting[0].push(Guess { toks: [], dec: [], logp: 0.0 })
+    for frame in 0..e.t {
+        let now = waiting[frame].clone()
+        waiting[frame] = []
+        for _ in 0..MANY + 1 {
+            if now.len() == 0 { break }
+            let order: Vec<Next> = []
+            for i in 0..now.len() { keep_best(mut order, Next { score: now[i].logp, guess: i, token: 0, logp: 0.0 }, width) }
+            let stay: Vec<Guess> = []
+            let h: Vec<f32> = []
+            for o in order {
+                // The decoder has not looked at a new guess before it is among the best.
+                if now[o.guess].dec.len() == 0 { now[o.guess].dec = m.after(now[o.guess].toks, lang) }
+                joint(enc, frame, now[o.guess].dec, mut h)
+            }
+            let logits = m.join_out[lang].l.apply(h, order.len())
+            let longs = lasts.apply(h, order.len())
+            for r in 0..order.len() {
+                let g = now[order[r].guess].clone()
+                let row = logits[r * out..(r + 1) * out]
+                let long = longs[r * long_n..(r + 1) * long_n]
+                let sum = log_sum(row)
+                let long_sum = log_sum(long)
+                let top: Vec<Next> = []
+                for k in 0..out {
+                    if top.len() < width || row[k] - sum > top[width - 1].score { keep_best(mut top, Next { score: row[k] - sum, guess: 0, token: k, logp: 0.0 }, width) }
+                }
+                // Here `guess` is the number of frames.
+                let ways: Vec<Next> = []
+                for n in top {
+                    for d in 0..long_n {
+                        if d == 0 && m.join_out[lang].ids[n.token] == 0 { continue }
+                        keep_best(mut ways, Next { score: g.logp + n.score + long[d] - long_sum, guess: d, token: n.token, logp: n.score }, width)
+                    }
+                }
+                for n in ways {
+                    let id = m.join_out[lang].ids[n.token]
+                    let next = g.clone()
+                    next.logp = n.score
+                    if id != 0 {
+                        next.toks.push(Token { id, frame, logp: n.logp })
+                        next.dec = []
+                    }
+                    if n.guess == 0 { join_guess(mut stay, move next) } else { join_guess(mut waiting[std.num.min(frame + n.guess, e.t)], move next) }
+                }
+            }
+            now = move stay
+        }
+        for g in now { join_guess(mut waiting[frame + 1], g.clone()) }
+    }
+    let done = waiting[e.t].clone()
+    if done.len() == 0 { return [] }
+    let best: u64 = 0
+    for i in 1..done.len() { if done[i].logp >= done[best].logp { best = i } }
+    done[best].toks.clone()
+}
+
+fn Model.search(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
+    if m.lasts is .Some(l) { return if width > 1 { m.beam_long(l, e, lang, width) } else { m.greedy_long(l, e, lang) } }
+    if width > 1 { m.beam(e, lang, width) } else { m.greedy(e, lang) }
+}
+
+/// How likely it is that the speaker has finished. None when the model cannot say.
+fn Model.finished(m: Model, e: Meaning, lang: u64) -> Option<f32> {
+    let .Some(head) = m.head else { return .None }
+    let n = std.num.min(e.t, HEAD_FRAMES)
+    let d = m.enc_d
+    .Some(head.chance(e.v[(e.t - n) * d..e.t * d], n, m.recall(m.search(e, lang, 1), true)))
+}
