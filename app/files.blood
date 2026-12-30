@@ -11,8 +11,30 @@ fn model_of(lang: str) -> str {
 
 const VAD: str = "silero_vad.onnx.gz"
 
-/// Where `make models` puts the models.
-fn models_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/hero/var/voice" }
+const PACKAGED_VOICE_DIR: str = "/opt/hero-blood/share/voice"
+
+/// Writable state directory for `language` and `names`.
+fn state_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/hero/var/voice" }
+
+/// Resolve STT models directory across `HERO_VOICE_MODELS_DIR`, `~/hero/var/voice`,
+/// and packaged `/opt/hero-blood/share/voice`.
+pub fn resolve_models_dir_with(home: str, ov: str) -> str needs { std.sys.Fs } {
+    let clean_ov = ov.trim()
+    if clean_ov != "" { return clean_ov }
+    let base = "${if home.trim() != "" { home.trim() } else { "." }}/hero/var/voice"
+    if (std.sys.Fs.exists("$base/$VAD") ?? false) || (std.sys.Fs.exists("$base/en-es-it-pt.tzf.gz") ?? false) {
+        return base
+    }
+    if (std.sys.Fs.exists("$PACKAGED_VOICE_DIR/$VAD") ?? false) || (std.sys.Fs.exists("$PACKAGED_VOICE_DIR/en-es-it-pt.tzf.gz") ?? false) {
+        return PACKAGED_VOICE_DIR.clone()
+    }
+    base
+}
+
+/// Where `make models` or packaged bundles put the models.
+fn models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    resolve_models_dir_with(std.sys.Env.var("HOME") ?? ".", std.sys.Env.var("HERO_VOICE_MODELS_DIR") ?? "")
+}
 
 /// What the window remembers for the next time: `language` and `names`.
 fn remember(dir: str, what: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {

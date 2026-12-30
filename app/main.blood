@@ -187,11 +187,12 @@ pub fn main() -> u8 {
         } }
         defer { std.sys.Signals.close(move watch) ?? () }
         let dir = models_dir()
+        let sdir = state_dir()
         let orders = std.sync.Channel.unbounded<Order>()
         let news = std.sync.Channel.unbounded<News>()
         let s = Model.new()
-        s.lang = place_of(remembered(dir, "language"))
-        s.names = remembered(dir, "names")
+        s.lang = place_of(remembered(sdir, "language"))
+        s.names = remembered(sdir, "names")
         let saved = s.lang
         let saved_names = s.names.clone()
         let code: u8 = 0
@@ -204,11 +205,11 @@ pub fn main() -> u8 {
                     for o in move std.mem.take(mut s.orders) { let _ = orders.send(move o) }
                     if s.lang != saved {
                         saved = s.lang
-                        remember(dir, "language", s.code())
+                        remember(sdir, "language", s.code())
                     }
                     if s.names != saved_names {
                         saved_names = s.names.clone()
-                        remember(dir, "names", s.names)
+                        remember(sdir, "names", s.names)
                     }
                     let changed = false
                     while news.try_recv() is .Ok(n) {

@@ -1,13 +1,36 @@
 /// Shared CLI implementation for `htts` and `hvoice speak`.
 namespace tts
 
-fn default_tts_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? "."
-    let base = "$home/hero/var/voice"
+const PACKAGED_TTS_BASE: str = "/opt/hero-blood/share/voice"
+
+pub fn resolve_tts_dir_with(home: str, ov: str, packaged_base: str) -> str needs { std.sys.Fs } {
+    let clean_ov = ov.trim()
+    if clean_ov != "" {
+        let ov_sub = "$clean_ov/phonon-31m-en"
+        if (std.sys.Fs.exists("$ov_sub/model.q8.gguf") ?? false) { return ov_sub }
+        if (std.sys.Fs.exists("$clean_ov/model.q8.gguf") ?? false) { return clean_ov }
+        return ov_sub
+    }
+    let clean_home = if home.trim() != "" { home.trim() } else { "." }
+    let base = "$clean_home/hero/var/voice"
     let sub = "$base/phonon-31m-en"
     if (std.sys.Fs.exists("$sub/model.q8.gguf") ?? false) { return sub }
     if (std.sys.Fs.exists("$base/model.q8.gguf") ?? false) { return base }
+    let pkg = packaged_base.trim()
+    if pkg != "" {
+        let pkg_sub = "$pkg/phonon-31m-en"
+        if (std.sys.Fs.exists("$pkg_sub/model.q8.gguf") ?? false) { return pkg_sub }
+        if (std.sys.Fs.exists("$pkg/model.q8.gguf") ?? false) { return pkg }
+    }
     sub
+}
+
+fn default_tts_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    resolve_tts_dir_with(
+        std.sys.Env.var("HOME") ?? ".",
+        std.sys.Env.var("HERO_VOICE_MODELS_DIR") ?? "",
+        PACKAGED_TTS_BASE,
+    )
 }
 
 fn print_help() needs { std.sys.Stdio } fails { Bad } {

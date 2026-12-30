@@ -297,3 +297,19 @@ test "Mimi decoder and WAV encoder produce valid 24 kHz mono WAV" {
         assert wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8 // "WAVE"
     }
 }
+
+test "resolve_tts_dir_with honors override, user var/voice, and packaged share/voice" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/opt/hero-blood/share/voice/phonon-31m-en")?
+        std.sys.Fs.write_atomic("/opt/hero-blood/share/voice/phonon-31m-en/model.q8.gguf", [1u8])?
+        assert resolve_tts_dir_with("/home/testuser", "", "/opt/hero-blood/share/voice") == "/opt/hero-blood/share/voice/phonon-31m-en"
+
+        std.sys.Fs.make_dir_all("/home/testuser/hero/var/voice/phonon-31m-en")?
+        std.sys.Fs.write_atomic("/home/testuser/hero/var/voice/phonon-31m-en/model.q8.gguf", [1u8])?
+        assert resolve_tts_dir_with("/home/testuser", "", "/opt/hero-blood/share/voice") == "/home/testuser/hero/var/voice/phonon-31m-en"
+
+        std.sys.Fs.make_dir_all("/custom/voice/phonon-31m-en")?
+        std.sys.Fs.write_atomic("/custom/voice/phonon-31m-en/model.q8.gguf", [1u8])?
+        assert resolve_tts_dir_with("/home/testuser", "/custom/voice", "/opt/hero-blood/share/voice") == "/custom/voice/phonon-31m-en"
+    }
+}
