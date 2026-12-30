@@ -1,0 +1,134 @@
+/// Shared CLI implementation for `htts` and `hvoice speak`.
+namespace tts
+
+fn default_tts_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = "$home/hero/var/voice"
+    let sub = "$base/phonon-31m-en"
+    if (std.sys.Fs.exists("$sub/model.q8.gguf") ?? false) { return sub }
+    if (std.sys.Fs.exists("$base/model.q8.gguf") ?? false) { return base }
+    sub
+}
+
+fn print_help() needs { std.sys.Stdio } fails { Bad } {
+    let msg = "Usage: htts [OPTIONS] TEXT -o OUT.wav\n"
+    msg.push("       hvoice speak [OPTIONS] TEXT -o OUT.wav\n\n")
+    msg.push("Options:\n")
+    msg.push("  -o, --out FILE         Output WAV path (default: out.wav)\n")
+    msg.push("  -v, --voice NAME       Voice name (default: default)\n")
+    msg.push("  -t, --temperature VAL  Sampling temperature (default: 0.3)\n")
+    msg.push("  -s, --seed N           PRNG seed (default: 4242424242424242)\n")
+    msg.push("  -m, --model DIR        Model directory (default: ~/hero/var/voice/phonon-31m-en)\n")
+    msg.push("      --raw              Disable English text normalization\n")
+    msg.push("      --floats           Run Q8_0 transformer weights dequantized as f32\n")
+    msg.push("      --list-voices      Print available voices and exit\n")
+    msg.push("  -h, --help             Show this help\n")
+    std.sys.Stdio.write_out(msg) catch { std.sys.IoError { .. } => fail Bad { why: "cannot write to stdout" } }
+}
+
+fn fmt_two(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let r = n % 100
+    if r < 10 { "${n / 100}.0$r" } else { "${n / 100}.$r" }
+}
+
+fn run_speak(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Bad } {
+    let out_path = "out.wav"
+    let voice = "default"
+    let temp: f32 = 0.3
+    let seed: u64 = 4242424242424242
+    let dir = default_tts_dir()
+    let normalize = true
+    let floats = false
+    let list_voices = false
+    let text_parts: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => {
+                print_help()?
+                return 0
+            }
+            "--raw" => { normalize = false }
+            "--floats" => { floats = true }
+            "--list-voices" => { list_voices = true }
+            "-o" | "--out" | "--output" => {
+                i += 1
+                if i >= args.len() { fail Bad { why: "$a requires a file path" } }
+                out_path = args[i].clone()
+            }
+            "-v" | "--voice" => {
+                i += 1
+                if i >= args.len() { fail Bad { why: "$a requires a voice name" } }
+                voice = args[i].clone()
+            }
+            "-m" | "--model" | "--dir" => {
+                i += 1
+                if i >= args.len() { fail Bad { why: "$a requires a directory path" } }
+                dir = args[i].clone()
+            }
+            "-t" | "--temperature" => {
+                i += 1
+                if i >= args.len() { fail Bad { why: "$a requires a number" } }
+                let v: Option<f64> = try std.num.parse_f64(args[i])
+                let .Some(fv) = v else { fail Bad { why: "invalid temperature: ${args[i]}" } }
+                temp = fv.to_f32()
+            }
+            "-s" | "--seed" => {
+                i += 1
+                if i >= args.len() { fail Bad { why: "$a requires an integer" } }
+                let v: Option<u64> = try std.text.parse_u64(args[i])
+                let .Some(sv) = v else { fail Bad { why: "invalid seed: ${args[i]}" } }
+                seed = sv
+            }
+            _ => {
+                if a.starts_with("-") { fail Bad { why: "unknown option: $a" } }
+                text_parts.push(a.clone())
+            }
+        }
+        i += 1
+    }
+
+    if !(std.sys.Fs.exists("$dir/model.q8.gguf") ?? false) {
+        fail Bad { why: "No TTS model in $dir. Run `make models-tts` in blood_voice." }
+    }
+
+    let t0 = std.perf.now_ns()
+    let m = if floats { Models.load_floats(dir)? } else { Models.load(dir)? }
+    let load_ms = (std.perf.now_ns() - t0) / 1_000_000
+
+    if list_voices {
+        for v in m.voices() {
+            std.sys.Stdio.write_out("$v\n") catch { std.sys.IoError { .. } => fail Bad { why: "cannot write to stdout" } }
+        }
+        return 0
+    }
+
+    let text = std.text.join(text_parts, " ")
+    if text.trim() == "" {
+        print_help()?
+        return 1
+    }
+
+    let t1 = std.perf.now_ns()
+    let pcm = synthesize_with(m, text, Options { voice, temperature: temp, seed, normalize })?
+    let synth_ms = (std.perf.now_ns() - t1) / 1_000_000
+    write_wav(out_path, pcm, m.sample_rate())?
+
+    let dur_s = pcm.len().to_f64() / m.sample_rate().to_f64()
+    let synth_s = synth_ms.to_f64() / 1000.0
+    let rtf = if dur_s > 0.0 { synth_s / dur_s } else { 0.0 }
+    std.sys.Stdio.eprintln("load ${load_ms} ms, audio ${fmt_two(dur_s)} s, synth ${synth_ms} ms, RTF ${fmt_two(rtf)}, wrote $out_path")
+    0
+}
+
+pub fn speak_cli(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    run_speak(args) catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+    }
+}

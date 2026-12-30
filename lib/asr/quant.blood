@@ -6,7 +6,7 @@
 /// instruction (`sdot`) multiplies 16 of them with 4 inputs of a row, that lie there four times.
 namespace asr
 
-struct Quant { n: u64, k: u64, g: u64, w: Vec<u8>, s: Vec<f32> }
+pub struct Quant { n: u64, k: u64, g: u64, w: Vec<u8>, s: Vec<f32> }
 
 /// Rows rounded to codes: each 4 of them four times. `s`: a scale for each row and group.
 struct Codes { q: Vec<u8>, s: Vec<f32> }
@@ -14,6 +14,20 @@ struct Codes { q: Vec<u8>, s: Vec<f32> }
 /// Empty weights for n outputs of k inputs. `g` inputs share a scale: it divides k, and is a multiple of 16.
 fn Quant.room(n: u64, k: u64, g: u64) -> Quant {
     Quant { n, k, g, w: Vec.filled<u8>(panels(n) * k * NR, 0u8), s: Vec.filled<f32>(panels(n) * (k / g) * NR, 0.0) }
+}
+
+/// Packs GGUF Q8_0 weights (n outputs of k inputs, k % 32 == 0) into NR=16 sdot panels.
+pub fn Quant.from_q8_0(n: u64, k: u64, bytes: [u8], at: u64) -> Quant {
+    let ng = k / 32
+    let w = Quant.room(n, k, 32)
+    for j in 0..n {
+        for c in 0..ng {
+            let block = at + (j * ng + c) * 34
+            w.s[w.scale_place(j, c)] = half_at(bytes, block)
+            for l in 0..32u64 { w.w[w.place(j, c * 32 + l)] = bytes[block + 2 + l] }
+        }
+    }
+    w
 }
 
 /// Where the weight of output j for input p lies.

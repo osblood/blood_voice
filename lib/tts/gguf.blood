@@ -1,0 +1,333 @@
+/// GGUF and Safetensors weight readers for Phonon 31M.
+namespace tts
+
+pub struct Bad { why: str }
+
+const GGML_F32: u32 = 0
+const GGML_F16: u32 = 1
+const GGML_Q8_0: u32 = 8
+const GGML_BF16: u32 = 30
+
+const GGUF_VAL_U8: u32 = 0
+const GGUF_VAL_I8: u32 = 1
+const GGUF_VAL_U16: u32 = 2
+const GGUF_VAL_I16: u32 = 3
+const GGUF_VAL_U32: u32 = 4
+const GGUF_VAL_I32: u32 = 5
+const GGUF_VAL_F32: u32 = 6
+const GGUF_VAL_BOOL: u32 = 7
+const GGUF_VAL_STR: u32 = 8
+const GGUF_VAL_ARR: u32 = 9
+const GGUF_VAL_U64: u32 = 10
+const GGUF_VAL_I64: u32 = 11
+const GGUF_VAL_F64: u32 = 12
+
+@derive(Copy)
+struct Cursor { at: u64 = 0 }
+
+fn short_err() -> Bad { Bad { why: "model file: truncated" } }
+
+fn u16_at(b: [u8], i: u64) -> u16 {
+    (b[i].to_u32() | (b[i + 1].to_u32() << 8)).to_u16()
+}
+
+fn u32_at(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+fn u64_at(b: [u8], i: u64) -> u64 {
+    let lo = u32_at(b, i).to_u64()
+    let hi = u32_at(b, i + 4).to_u64()
+    lo | (hi << 32)
+}
+
+fn f32_at(b: [u8], i: u64) -> f32 { std.f32.from_bits(u32_at(b, i)) }
+
+fn bf16_at(b: [u8], i: u64) -> f32 {
+    std.f32.from_bits(u16_at(b, i).to_u32() << 16)
+}
+
+fn Cursor.take(mut c: Cursor, b: [u8], n: u64) -> u64 fails { Bad } {
+    let start = c.at
+    if n > b.len() || start > b.len() - n { fail short_err() }
+    c.at = start + n
+    start
+}
+
+fn Cursor.u8(mut c: Cursor, b: [u8]) -> u8 fails { Bad } {
+    let i = c.take(b, 1)?
+    b[i]
+}
+
+fn Cursor.u16(mut c: Cursor, b: [u8]) -> u16 fails { Bad } {
+    let i = c.take(b, 2)?
+    u16_at(b, i)
+}
+
+fn Cursor.u32(mut c: Cursor, b: [u8]) -> u32 fails { Bad } {
+    let i = c.take(b, 4)?
+    u32_at(b, i)
+}
+
+fn Cursor.u64(mut c: Cursor, b: [u8]) -> u64 fails { Bad } {
+    let i = c.take(b, 8)?
+    u64_at(b, i)
+}
+
+fn Cursor.count(mut c: Cursor, b: [u8], version: u32) -> u64 fails { Bad } {
+    if version == 1 { c.u32(b)?.to_u64() } else { c.u64(b)? }
+}
+
+fn Cursor.string(mut c: Cursor, b: [u8], version: u32) -> str fails { Bad } {
+    let n = c.count(b, version)?
+    let i = c.take(b, n)?
+    let end = i + n
+    while end > i && b[end - 1] == 0u8 { end -= 1 }
+    std.text.from_utf8_slice(b[i..end]) catch { _ => fail Bad { why: "gguf: bad utf-8 string" } }
+}
+
+fn skip_gguf_val(mut c: Cursor, b: [u8], vtype: u32, version: u32) fails { Bad } {
+    match vtype {
+        GGUF_VAL_U8 | GGUF_VAL_I8 | GGUF_VAL_BOOL => { let _ = c.take(b, 1)? }
+        GGUF_VAL_U16 | GGUF_VAL_I16 => { let _ = c.take(b, 2)? }
+        GGUF_VAL_U32 | GGUF_VAL_I32 | GGUF_VAL_F32 => { let _ = c.take(b, 4)? }
+        GGUF_VAL_U64 | GGUF_VAL_I64 | GGUF_VAL_F64 => { let _ = c.take(b, 8)? }
+        GGUF_VAL_STR => { let _ = c.string(b, version)? }
+        GGUF_VAL_ARR => {
+            let elem_type = c.u32(b)?
+            let len = c.count(b, version)?
+            for _ in 0..len { skip_gguf_val(mut c, b, elem_type, version)? }
+        }
+        _ => fail Bad { why: "gguf: unsupported metadata value type $vtype" }
+    }
+}
+
+fn read_gguf_uint(mut c: Cursor, b: [u8], vtype: u32, version: u32) -> Option<u64> fails { Bad } {
+    match vtype {
+        GGUF_VAL_U8 => .Some(c.u8(b)?.to_u64())
+        GGUF_VAL_U16 => .Some(c.u16(b)?.to_u64())
+        GGUF_VAL_U32 => .Some(c.u32(b)?.to_u64())
+        GGUF_VAL_U64 => .Some(c.u64(b)?)
+        _ => {
+            skip_gguf_val(mut c, b, vtype, version)?
+            .None
+        }
+    }
+}
+
+/// Maps upstream Phonon checkpoint names onto runtime module names.
+fn remap_key(raw: str) -> Option<str> {
+    if raw.contains("flow.w_s_t") || raw.contains("quantizer.vq") || raw.contains("quantizer.logvar_proj") {
+        return .None
+    }
+    let s = raw.replace(
+        "flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight",
+        "flow_lm.speaker_proj_weight"
+    )
+    let s = s.replace(
+        "flow_lm.condition_provider.conditioners.transcript_in_segment.",
+        "flow_lm.conditioner."
+    )
+    let s = s.replace("flow_lm.backbone.", "flow_lm.transformer.")
+    let s = s.replace("flow_lm.flow.", "flow_lm.flow_net.")
+    let s = s.replace("mimi.model.", "mimi.")
+    .Some(s)
+}
+
+struct GgufTensor { dims: Vec<u64>, dtype: u32, offset: u64 }
+
+struct Gguf {
+    bytes: Vec<u8>
+    tensors: Map<str, GgufTensor>
+    data_offset: u64
+    floats: bool
+}
+
+fn Gguf.parse(move bytes: Vec<u8>, floats: bool = false) -> Gguf fails { Bad } {
+    let tensors: Map<str, GgufTensor> = Map.new()
+    let data_offset: u64 = 0
+    {
+        let b: [u8] = bytes
+        let c = Cursor {}
+        let magic = c.u32(b)?
+        if magic != 0x46554747u32 { fail Bad { why: "not a GGUF file" } }
+        let version = c.u32(b)?
+        if version < 1 || version > 3 { fail Bad { why: "gguf: unsupported version $version" } }
+        let tensor_count = c.count(b, version)?
+        let kv_count = c.count(b, version)?
+        let alignment: u64 = 32
+        for _ in 0..kv_count {
+            let key = c.string(b, version)?
+            let vtype = c.u32(b)?
+            if key == "general.alignment" {
+                if read_gguf_uint(mut c, b, vtype, version)? is .Some(a) {
+                    if a > 0 { alignment = a }
+                }
+            } else {
+                skip_gguf_val(mut c, b, vtype, version)?
+            }
+        }
+        for _ in 0..tensor_count {
+            let raw_name = c.string(b, version)?
+            let ndim = c.u32(b)?.to_u64()
+            if ndim > 8 { fail Bad { why: "gguf: tensor $raw_name has too many dimensions ($ndim)" } }
+            let raw_dims: Vec<u64> = Vec.with_capacity(ndim)
+            for _ in 0..ndim { raw_dims.push(c.count(b, version)?) }
+            let dims: Vec<u64> = Vec.with_capacity(ndim)
+            for i in 0..ndim { dims.push(raw_dims[ndim - 1 - i]) }
+            let dtype = c.u32(b)?
+            let offset = c.u64(b)?
+            if remap_key(raw_name) is .Some(name) {
+                tensors.insert(move name, GgufTensor { dims: move dims, dtype, offset })
+            }
+        }
+        data_offset = (c.at + alignment - 1) / alignment * alignment
+        if data_offset > b.len() { fail short_err() }
+    }
+    Gguf { bytes: move bytes, tensors: move tensors, data_offset, floats }
+}
+
+fn Gguf.has(g: Gguf, name: str) -> bool { g.tensors.contains(name) }
+
+fn Gguf.shape(g: Gguf, name: str) -> Vec<u64> fails { Bad } {
+    let .Some(t) = g.tensors.get_view(name) else { fail Bad { why: "gguf: missing tensor $name" } }
+    t.dims.clone()
+}
+
+fn elem_count(dims: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in dims { n *= d }
+    n
+}
+
+fn Gguf.f32s(g: Gguf, name: str) -> Vec<f32> fails { Bad } {
+    let .Some(t) = g.tensors.get_view(name) else { fail Bad { why: "gguf: missing tensor $name" } }
+    let n = elem_count(t.dims)
+    let at = g.data_offset + t.offset
+    let b: [u8] = g.bytes
+    let out = Vec.filled<f32>(n, 0.0)
+    match t.dtype {
+        GGML_F32 => {
+            if at + n * 4 > b.len() { fail short_err() }
+            for i in 0..n { out[i] = f32_at(b, at + i * 4) }
+        }
+        GGML_F16 => {
+            if at + n * 2 > b.len() { fail short_err() }
+            for i in 0..n { out[i] = asr.half_at(b, at + i * 2) }
+        }
+        GGML_BF16 => {
+            if at + n * 2 > b.len() { fail short_err() }
+            for i in 0..n { out[i] = bf16_at(b, at + i * 2) }
+        }
+        GGML_Q8_0 => {
+            if n % 32 != 0 { fail Bad { why: "gguf: Q8_0 tensor $name has $n elements" } }
+            let blocks = n / 32
+            if at + blocks * 34 > b.len() { fail short_err() }
+            for blk in 0..blocks {
+                let p = at + blk * 34
+                let scale = asr.half_at(b, p)
+                for l in 0..32u64 {
+                    out[blk * 32 + l] = b[p + 2 + l].to_i8().to_f32() * scale
+                }
+            }
+        }
+        _ => fail Bad { why: "gguf: unsupported dtype ${t.dtype} for $name" }
+    }
+    out
+}
+
+fn Gguf.vec(g: Gguf, name: str, expected: u64) -> Vec<f32> fails { Bad } {
+    let v = g.f32s(name)?
+    if v.len() != expected { fail Bad { why: "gguf: $name has ${v.len()} values, expected $expected" } }
+    v
+}
+
+fn Gguf.linear(g: Gguf, name: str, bias: bool, n: u64, k: u64) -> asr.Linear fails { Bad } {
+    let wname = "$name.weight"
+    let .Some(t) = g.tensors.get_view(wname) else { fail Bad { why: "gguf: missing tensor $wname" } }
+    if t.dims.len() != 2 || t.dims[0] != n || t.dims[1] != k {
+        fail Bad { why: "gguf: $wname has unexpected shape" }
+    }
+    let b: Vec<f32> = if bias { g.vec("$name.bias", n)? } else { [] }
+    if !g.floats && t.dtype == GGML_Q8_0 && k % 32 == 0 {
+        let blocks = n * (k / 32)
+        let at = g.data_offset + t.offset
+        if at + blocks * 34 > g.bytes.len() { fail short_err() }
+        return asr.Linear.from_q8_0_fine(n, k, g.bytes, at, move b)
+    }
+    asr.Linear.new(g.f32s(wname)?, n, k, move b)
+}
+
+// ---- Safetensors reader (for voice embeddings) ----
+
+struct StTensor { dtype: str, dims: Vec<u64>, start: u64, end: u64 }
+
+struct Safetensors {
+    bytes: Vec<u8>
+    data_offset: u64
+    tensors: Map<str, StTensor>
+    order: Vec<str>
+}
+
+fn Safetensors.parse(move bytes: Vec<u8>) -> Safetensors fails { Bad } {
+    let tensors: Map<str, StTensor> = Map.new()
+    let order: Vec<str> = []
+    let data_offset: u64 = 0
+    {
+        let b: [u8] = bytes
+        if b.len() < 8 { fail Bad { why: "safetensors: file too short" } }
+        let hdr_len = u64_at(b, 0)
+        if hdr_len > 100 * 1024 * 1024 || 8 + hdr_len > b.len() {
+            fail Bad { why: "safetensors: invalid header length" }
+        }
+        data_offset = 8 + hdr_len
+        let root = std.json.Cursor.new(b[8..data_offset])
+        while (root.next_field() catch { _ => fail Bad { why: "safetensors: invalid json header" } }) is .Some(f) {
+            if f.key_eq("__metadata__") { continue }
+            let tname = f.key_str() catch { _ => fail Bad { why: "safetensors: bad key" } }
+            let val = f.value
+            let dtype = val.field("dtype").as_str() catch { _ => fail Bad { why: "safetensors: missing dtype" } }
+            let shape_c = val.field("shape") catch { _ => fail Bad { why: "safetensors: missing shape" } }
+            let dims: Vec<u64> = []
+            while (shape_c.next_elem() catch { _ => fail Bad { why: "safetensors: bad shape" } }) is .Some(el) {
+                dims.push(el.as_u64() catch { _ => fail Bad { why: "safetensors: bad dim" } })
+            }
+            let off_c = val.field("data_offsets") catch { _ => fail Bad { why: "safetensors: missing data_offsets" } }
+            let s_el = off_c.next_elem() catch { _ => fail Bad { why: "safetensors: bad offsets" } }
+            let e_el = off_c.next_elem() catch { _ => fail Bad { why: "safetensors: bad offsets" } }
+            let .Some(s_v) = s_el else { fail Bad { why: "safetensors: missing start offset" } }
+            let .Some(e_v) = e_el else { fail Bad { why: "safetensors: missing end offset" } }
+            let start = s_v.as_u64() catch { _ => fail Bad { why: "safetensors: bad start offset" } }
+            let end = e_v.as_u64() catch { _ => fail Bad { why: "safetensors: bad end offset" } }
+            order.push(tname.clone())
+            tensors.insert(move tname, StTensor { dtype: move dtype, dims: move dims, start, end })
+        }
+    }
+    Safetensors { bytes: move bytes, data_offset, tensors: move tensors, order: move order }
+}
+
+fn Safetensors.f32s(st: Safetensors, name: str) -> (Vec<u64>, Vec<f32>) fails { Bad } {
+    let .Some(t) = st.tensors.get_view(name) else { fail Bad { why: "safetensors: missing tensor $name" } }
+    let n = elem_count(t.dims)
+    let at = st.data_offset + t.start
+    let end = st.data_offset + t.end
+    let b: [u8] = st.bytes
+    if end > b.len() || end < at { fail Bad { why: "safetensors: out of bounds data for $name" } }
+    let out = Vec.filled<f32>(n, 0.0)
+    match t.dtype {
+        "F32" => {
+            if at + n * 4 > end { fail Bad { why: "safetensors: short F32 data for $name" } }
+            for i in 0..n { out[i] = f32_at(b, at + i * 4) }
+        }
+        "F16" => {
+            if at + n * 2 > end { fail Bad { why: "safetensors: short F16 data for $name" } }
+            for i in 0..n { out[i] = asr.half_at(b, at + i * 2) }
+        }
+        "BF16" => {
+            if at + n * 2 > end { fail Bad { why: "safetensors: short BF16 data for $name" } }
+            for i in 0..n { out[i] = bf16_at(b, at + i * 2) }
+        }
+        _ => fail Bad { why: "safetensors: unsupported dtype ${t.dtype} for $name" }
+    }
+    (t.dims.clone(), move out)
+}

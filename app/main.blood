@@ -127,6 +127,9 @@ fn wants_capture(args: Vec<str>) -> bool {
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, mic.Queue } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "speak" {
+            return tts.speak_cli(args.slice(1, args.len()))
+        }
         if wants_capture(args) {
             return poraui.capture.command<Model, Msg>("Blood Voice", poraui.capture.Size { width: 760, height: 620 }, SCENES) { o => scene(o.scene) }
         }

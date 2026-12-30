@@ -1,6 +1,6 @@
 # blood_voice
 
-Speech to text on your own computer, written in the language Blood. Speak or give it a WAV file, and read what was said.
+Offline speech to text and text to speech on your own computer, written in the language Blood.
 Nothing leaves the machine.
 
 ![The window, with a Dutch recording of which it found the language](docs/blood_voice_manual/img/window.png)
@@ -22,9 +22,12 @@ Blood, and that has a layer in C/Objective-C between Blood and the OS.
 ## Start
 
 ```bash
-make models     # brings the models to ~/hero/var/voice (77 MB, once)
-make install    # builds hvoice, and puts it in ~/hero/bin
-hvoice          # opens the window
+make models       # brings the STT models to ~/hero/var/voice (77 MB, once)
+make models-tts   # brings the Phonon 31M Q8_0 TTS model to ~/hero/var/voice/phonon-31m-en (63 MB, once)
+make install      # builds hvoice and htts, and puts them in ~/hero/bin
+hvoice            # opens the STT window
+htts "Hello from Blood OS." -o hello.wav
+hvoice speak "Hello from Blood OS." -o hello.wav
 ```
 
 It needs Blood 0.0.26, and `blood_lib` and `poraui` beside this repo.
@@ -69,8 +72,10 @@ a long recording.
 | Folder | What it holds |
 |---|---|
 | `lib/asr` | the recognizer. No dependencies |
+| `lib/tts` | pure-Blood Phonon 31M text-to-speech (flow-matching LM + Mimi decoder, 24 kHz WAV) |
 | `lib/mic` | the microphone (AudioToolbox on macOS, ALSA via `libasound.so.2` on Linux) |
-| `app` | `hvoice`: the window, the command line, and the worker that keeps the window free |
+| `app` | `hvoice`: the window, the command line (STT and `hvoice speak`), and the worker |
+| `htts` | `htts`: lightweight standalone offline TTS command-line tool |
 
 In `lib/asr`: `tensors` reads the model file, `matrix` is the arithmetic and `quant` that of 8 bits, `sound` the bands of tone, `speech` the VAD,
 `encoder` and `zapformer` the two encoders, `model` the search, `names` the words to expect, `text` the rules of writing, and
@@ -84,6 +89,10 @@ let t = asr.Transcription.new(models, "nl")?
 t.push(samples)     // 16 kHz, one channel, as often as you like
 t.finish()
 while t.next(models) is .Some(words) { ... }
+
+let tts_models = tts.Models.load(tts_dir)?
+let pcm = tts.synthesize(tts_models, "Hello from Blood OS.", "default")?
+tts.write_wav("out.wav", pcm, tts.RATE)?
 ```
 
 ## Work on it

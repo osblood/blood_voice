@@ -16,3 +16,9 @@ The models that find out the language (tinylid) and make the paragraphs (tinypar
 
 The recordings for `make compare` are not in this repository either. `make compare-setup` brings them from FLEURS (Google,
 CC BY 4.0) and Multilingual LibriSpeech (CC BY 4.0).
+
+lib/tts is a port to the language Blood of Phonon / xn-ptts, https://github.com/gradium-ai/xn-ptts,
+which is licensed under MIT OR Apache-2.0 (used here under the Apache License, Version 2.0).
+
+The TTS model weights (`gradium/phonon-31m-en`) are not in this repository. `make models-tts` brings them from
+https://huggingface.co/gradium/phonon-31m-en (Apache License, Version 2.0).

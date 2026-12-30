@@ -1,0 +1,182 @@
+/// Mimi neural audio decoder: latent -> quantizer proj -> upsample -> transformer -> SEANet -> 24 kHz PCM.
+namespace tts
+
+struct ResnetBlock {
+    conv1: StreamingConv1d
+    conv2: StreamingConv1d
+}
+
+struct ResnetBlockState {
+    s1: Conv1dState
+    s2: Conv1dState
+}
+
+fn ResnetBlock.load(g: Gguf, prefix: str, dim: u64, k: u64, dil: u64, compress: u64) -> ResnetBlock fails { Bad } {
+    let hidden = dim / compress
+    ResnetBlock {
+        conv1: StreamingConv1d.load(g, "$prefix.block.1.conv", dim, hidden, k, dil, false)?,
+        conv2: StreamingConv1d.load(g, "$prefix.block.3.conv", hidden, dim, 1, 1, false)?
+    }
+}
+
+fn ResnetBlock.init_state(b: ResnetBlock) -> ResnetBlockState {
+    ResnetBlockState { s1: b.conv1.init_state(), s2: b.conv2.init_state() }
+}
+
+fn ResnetBlock.forward(b: ResnetBlock, x: [f32], t: u64, mut st: ResnetBlockState) -> Vec<f32> needs { std.tasks.Tasks } {
+    let v = Vec.filled<f32>(x.len(), 0.0)
+    for i in 0..x.len() { v[i] = x[i] }
+    elu(mut v)
+    let v1 = b.conv1.forward(v, t, mut st.s1)
+    elu(mut v1)
+    let v2 = b.conv2.forward(v1, t, mut st.s2)
+    asr.add(mut v2, x)
+    v2
+}
+
+struct SeanetStage {
+    upsample: StreamingConvTr1d
+    res: ResnetBlock
+}
+
+struct SeanetStageState {
+    up: ConvTrState
+    res: ResnetBlockState
+}
+
+struct SeanetDecoder {
+    init_conv: StreamingConv1d
+    stages: Vec<SeanetStage>
+    final_conv: StreamingConv1d
+}
+
+struct SeanetState {
+    init_s: Conv1dState
+    stages: Vec<SeanetStageState>
+    final_s: Conv1dState
+}
+
+fn SeanetDecoder.load(g: Gguf, cfg: Config) -> SeanetDecoder fails { Bad } {
+    let mult: u64 = 1u64 << cfg.mimi_ratios.len()
+    let dim = cfg.mimi_dim
+    let nf = cfg.mimi_n_filters
+    let init_conv = StreamingConv1d.load(g, "mimi.decoder.model.0.conv", dim, mult * nf, cfg.mimi_kernel_size, 1, false)?
+    let stages: Vec<SeanetStage> = Vec.with_capacity(cfg.mimi_ratios.len())
+    let idx: u64 = 1
+    for r in cfg.mimi_ratios {
+        let up_in = mult * nf
+        let up_out = up_in / 2
+        let upsample = StreamingConvTr1d.load(g, "mimi.decoder.model.${idx + 1}.convtr", up_in, up_out, r * 2, r, 1)?
+        idx += 2
+        let res = ResnetBlock.load(g, "mimi.decoder.model.$idx", up_out, cfg.mimi_res_kernel_size, 1, cfg.mimi_compress)?
+        idx += 1
+        stages.push(SeanetStage { upsample: move upsample, res: move res })
+        mult /= 2
+    }
+    let final_conv = StreamingConv1d.load(g, "mimi.decoder.model.${idx + 1}.conv", nf, 1, cfg.mimi_last_kernel_size, 1, false)?
+    SeanetDecoder { init_conv: move init_conv, stages: move stages, final_conv: move final_conv }
+}
+
+fn SeanetDecoder.init_state(d: SeanetDecoder) -> SeanetState {
+    let stages: Vec<SeanetStageState> = Vec.with_capacity(d.stages.len())
+    for s in d.stages {
+        stages.push(SeanetStageState { up: s.upsample.init_state(), res: s.res.init_state() })
+    }
+    SeanetState {
+        init_s: d.init_conv.init_state(),
+        stages: move stages,
+        final_s: d.final_conv.init_state()
+    }
+}
+
+fn SeanetDecoder.forward(d: SeanetDecoder, z: [f32], t: u64, mut st: SeanetState) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cur_t = t
+    let cur = d.init_conv.forward(z, cur_t, mut st.init_s)
+    for i in 0..d.stages.len() {
+        elu(mut cur)
+        let s = d.stages[i]
+        cur = s.upsample.forward(cur, cur_t, mut st.stages[i].up)
+        cur_t *= s.upsample.stride
+        cur = s.res.forward(cur, cur_t, mut st.stages[i].res)
+    }
+    elu(mut cur)
+    d.final_conv.forward(cur, cur_t, mut st.final_s)
+}
+
+struct MimiDecoder {
+    quant_proj: asr.Linear
+    upsample: StreamingConvTr1d
+    transformer: Transformer
+    seanet: SeanetDecoder
+    sample_rate: u32
+    frame_rate: f64
+    dim: u64
+    ldim: u64
+    context: u64
+}
+
+struct MimiState {
+    up: ConvTrState
+    tr: TransformerState
+    seanet: SeanetState
+}
+
+fn MimiDecoder.load(g: Gguf, cfg: Config) -> MimiDecoder fails { Bad } {
+    let qdim = cfg.ldim
+    let dim = cfg.mimi_dim
+    let qw = g.vec("mimi.quantizer.output_proj.weight", dim * qdim)?
+    let qb = if g.has("mimi.quantizer.output_proj.bias") { g.vec("mimi.quantizer.output_proj.bias", dim)? } else { [] }
+    let quant_proj = asr.Linear.new(qw, dim, qdim, move qb)
+
+    let hop: u64 = 1
+    for r in cfg.mimi_ratios { hop *= r }
+    let frame_samples = std.f64.round(cfg.sample_rate.to_f64() / cfg.frame_rate).to_u64()
+    let stride = frame_samples / hop
+
+    let upsample = StreamingConvTr1d.load(g, "mimi.upsample.convtr.convtr", dim, dim, stride * 2, stride, dim)?
+    let transformer = Transformer.load(
+        g, "mimi.decoder_transformer.transformer",
+        cfg.mimi_tr_layers, dim, cfg.mimi_tr_heads, cfg.mimi_tr_ffn,
+        cfg.mimi_tr_context, cfg.mimi_tr_max_period, true
+    )?
+    let seanet = SeanetDecoder.load(g, cfg)?
+
+    MimiDecoder {
+        quant_proj: move quant_proj,
+        upsample: move upsample,
+        transformer: move transformer,
+        seanet: move seanet,
+        sample_rate: cfg.sample_rate,
+        frame_rate: cfg.frame_rate,
+        dim,
+        ldim: qdim,
+        context: cfg.mimi_tr_context
+    }
+}
+
+fn MimiDecoder.init_state(m: MimiDecoder) -> MimiState {
+    MimiState {
+        up: m.upsample.init_state(),
+        tr: m.transformer.init_state(m.context + 256),
+        seanet: m.seanet.init_state()
+    }
+}
+
+/// Decodes `n_frames` latent vectors [n_frames, ldim] into mono PCM samples.
+fn MimiDecoder.decode(m: MimiDecoder, latents: [f32], n_frames: u64, emb_mean: [f32], emb_std: [f32], mut st: MimiState) -> Vec<f32> needs { std.tasks.Tasks } {
+    if n_frames == 0 { return [] }
+    let denorm = Vec.filled<f32>(n_frames * m.ldim, 0.0)
+    for t in 0..n_frames {
+        let base = t * m.ldim
+        for i in 0..m.ldim { denorm[base + i] = latents[base + i] * emb_std[i] + emb_mean[i] }
+    }
+    // [n_frames, ldim] -> [n_frames, dim] -> [dim, n_frames]
+    let q = asr.transpose(m.quant_proj.apply(denorm, n_frames), n_frames, m.dim)
+    let up = m.upsample.forward(q, n_frames, mut st.up)
+    let up_t = n_frames * m.upsample.stride
+    // Transformer expects [up_t, dim]
+    let tr_in = asr.transpose(up, m.dim, up_t)
+    let tr_out = m.transformer.forward(mut tr_in, up_t, mut st.tr)
+    let seanet_in = asr.transpose(tr_out, up_t, m.dim)
+    m.seanet.forward(seanet_in, up_t, mut st.seanet)
+}

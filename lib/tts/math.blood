@@ -1,0 +1,537 @@
+/// Neural network primitives for Phonon TTS: activations, norms, RoPE, attention, and streaming convolutions.
+namespace tts
+
+const INV_SQRT2: f32 = 0.7071067811865475
+
+fn gelu_erf(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = 0.5 * v * (1.0 + std.f32.erf(v * INV_SQRT2))
+    }
+}
+
+fn silu(mut x: [f32]) {
+    for i in 0..x.len() { x[i] = x[i] * asr.sigmoid(x[i]) }
+}
+
+fn elu(mut x: [f32]) {
+    for i in 0..x.len() {
+        if x[i] < 0.0 { x[i] = asr.exp(x[i]) - 1.0 }
+    }
+}
+
+fn layer_norm(mut x: [f32], w: [f32], b: [f32], eps: f32) {
+    let d = w.len()
+    let rows = x.len() / d
+    for r in 0..rows {
+        let at = r * d
+        let sum: f32 = 0.0
+        for i in 0..d { sum += x[at + i] }
+        let mean = sum / d.to_f32()
+        let var: f32 = 0.0
+        for i in 0..d {
+            let v = x[at + i] - mean
+            var += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(var / d.to_f32() + eps)
+        for i in 0..d { x[at + i] = (x[at + i] - mean) * inv * w[i] + b[i] }
+    }
+}
+
+fn layer_norm_no_affine(mut x: [f32], d: u64, eps: f32) {
+    let rows = x.len() / d
+    for r in 0..rows {
+        let at = r * d
+        let sum: f32 = 0.0
+        for i in 0..d { sum += x[at + i] }
+        let mean = sum / d.to_f32()
+        let var: f32 = 0.0
+        for i in 0..d {
+            let v = x[at + i] - mean
+            var += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(var / d.to_f32() + eps)
+        for i in 0..d { x[at + i] = (x[at + i] - mean) * inv }
+    }
+}
+
+fn modulate(mut x: [f32], ada: [f32], d: u64, ada_stride: u64) {
+    let rows = x.len() / d
+    for r in 0..rows {
+        let xa = r * d
+        let aa = r * ada_stride
+        for i in 0..d { x[xa + i] = x[xa + i] * (1.0 + ada[aa + d + i]) + ada[aa + i] }
+    }
+}
+
+fn rms_norm_alpha(mut x: [f32], alpha: [f32], eps: f32) {
+    let d = alpha.len()
+    let rows = x.len() / d
+    for r in 0..rows {
+        let at = r * d
+        let ms: f32 = 0.0
+        for i in 0..d { ms += x[at + i] * x[at + i] }
+        let inv = 1.0 / std.f32.sqrt(ms / d.to_f32() + eps)
+        for i in 0..d { x[at + i] = x[at + i] * inv * alpha[i] }
+    }
+}
+
+fn dot_f32x8(a: [f32], a_at: u64, b: [f32], b_at: u64, d: u64) -> f32 {
+    let whole = d / 8 * 8
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < whole {
+        sum = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(a, a_at + i),
+            std.simd.f32x8.load_slice(b, b_at + i),
+            sum
+        )
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(sum)
+    while i < d {
+        s += a[a_at + i] * b[b_at + i]
+        i += 1
+    }
+    s
+}
+
+fn rope_inv_freq(head_dim: u64, max_period: f32) -> Vec<f32> {
+    let half = head_dim / 2
+    let out = Vec.with_capacity(half)
+    for i in 0..half {
+        let exp = i.to_f32() / half.to_f32()
+        out.push(1.0 / std.f32.pow(max_period, exp))
+    }
+    out
+}
+
+fn apply_rope_interleaved(mut q: [f32], mut k: [f32], pos: u64, seq: u64, heads: u64, head_dim: u64, inv_freq: [f32]) {
+    let half = head_dim / 2
+    let d_model = heads * head_dim
+    let cos = Vec.filled<f32>(half, 0.0)
+    let sin = Vec.filled<f32>(half, 0.0)
+    for t in 0..seq {
+        let p = (pos + t).to_f32()
+        for i in 0..half {
+            let (s, c) = std.f32.sin_cos(p * inv_freq[i])
+            cos[i] = c
+            sin[i] = s
+        }
+        for h in 0..heads {
+            let base = t * d_model + h * head_dim
+            for i in 0..half {
+                let c = cos[i]
+                let s = sin[i]
+                let q0 = q[base + 2 * i]
+                let q1 = q[base + 2 * i + 1]
+                q[base + 2 * i] = q0 * c - q1 * s
+                q[base + 2 * i + 1] = q0 * s + q1 * c
+                let k0 = k[base + 2 * i]
+                let k1 = k[base + 2 * i + 1]
+                k[base + 2 * i] = k0 * c - k1 * s
+                k[base + 2 * i + 1] = k0 * s + k1 * c
+            }
+        }
+    }
+}
+
+// ---- Streaming Transformer (shared by FlowLM and Mimi) ----
+
+struct TransformerLayer {
+    norm1_w: Vec<f32>
+    norm1_b: Vec<f32>
+    in_proj: asr.Linear
+    out_proj: asr.Linear
+    norm2_w: Vec<f32>
+    norm2_b: Vec<f32>
+    linear1: asr.Linear
+    linear2: asr.Linear
+    ls1: Vec<f32>
+    ls2: Vec<f32>
+}
+
+struct KvLayerState {
+    /// Stored as [heads, cap, head_dim] for contiguous per-head dot products.
+    k: Vec<f32>
+    v: Vec<f32>
+    cap: u64
+    len: u64 = 0
+    abs_pos: u64 = 0
+}
+
+struct TransformerState {
+    layers: Vec<KvLayerState>
+    heads: u64
+    head_dim: u64
+}
+
+struct Transformer {
+    layers: Vec<TransformerLayer>
+    d_model: u64
+    heads: u64
+    head_dim: u64
+    context: u64
+    inv_freq: Vec<f32>
+}
+
+fn Transformer.load(g: Gguf, prefix: str, num_layers: u64, d_model: u64, heads: u64, ffn: u64, context: u64, max_period: f32, has_ls: bool) -> Transformer fails { Bad } {
+    let layers: Vec<TransformerLayer> = Vec.with_capacity(num_layers)
+    for i in 0..num_layers {
+        let lp = "$prefix.layers.$i"
+        let norm1_w = g.vec("$lp.norm1.weight", d_model)?
+        let norm1_b = g.vec("$lp.norm1.bias", d_model)?
+        let in_proj = g.linear("$lp.self_attn.in_proj", false, 3 * d_model, d_model)?
+        let out_proj = g.linear("$lp.self_attn.out_proj", false, d_model, d_model)?
+        let norm2_w = g.vec("$lp.norm2.weight", d_model)?
+        let norm2_b = g.vec("$lp.norm2.bias", d_model)?
+        let linear1 = g.linear("$lp.linear1", false, ffn, d_model)?
+        let linear2 = g.linear("$lp.linear2", false, d_model, ffn)?
+        let ls1: Vec<f32> = if has_ls { g.vec("$lp.layer_scale_1.scale", d_model)? } else { [] }
+        let ls2: Vec<f32> = if has_ls { g.vec("$lp.layer_scale_2.scale", d_model)? } else { [] }
+        layers.push(TransformerLayer {
+            norm1_w: move norm1_w, norm1_b: move norm1_b,
+            in_proj: move in_proj, out_proj: move out_proj,
+            norm2_w: move norm2_w, norm2_b: move norm2_b,
+            linear1: move linear1, linear2: move linear2,
+            ls1: move ls1, ls2: move ls2
+        })
+    }
+    let head_dim = d_model / heads
+    Transformer {
+        layers: move layers,
+        d_model,
+        heads,
+        head_dim,
+        context,
+        inv_freq: rope_inv_freq(head_dim, max_period)
+    }
+}
+
+fn Transformer.init_state(tr: Transformer, cap: u64) -> TransformerState {
+    let layers: Vec<KvLayerState> = Vec.with_capacity(tr.layers.len())
+    let per_layer = tr.heads * cap * tr.head_dim
+    for _ in 0..tr.layers.len() {
+        layers.push(KvLayerState { k: Vec.filled<f32>(per_layer, 0.0), v: Vec.filled<f32>(per_layer, 0.0), cap })
+    }
+    TransformerState { layers: move layers, heads: tr.heads, head_dim: tr.head_dim }
+}
+
+fn TransformerState.clone_with_cap(src: TransformerState, new_cap: u64) -> TransformerState {
+    let layers: Vec<KvLayerState> = Vec.with_capacity(src.layers.len())
+    let per_layer = src.heads * new_cap * src.head_dim
+    for l in src.layers {
+        let k = Vec.filled<f32>(per_layer, 0.0)
+        let v = Vec.filled<f32>(per_layer, 0.0)
+        let copy_len = std.num.min(l.len, new_cap)
+        for h in 0..src.heads {
+            let src_base = h * l.cap * src.head_dim
+            let dst_base = h * new_cap * src.head_dim
+            let n = copy_len * src.head_dim
+            for i in 0..n {
+                k[dst_base + i] = l.k[src_base + i]
+                v[dst_base + i] = l.v[src_base + i]
+            }
+        }
+        layers.push(KvLayerState { k: move k, v: move v, cap: new_cap, len: copy_len, abs_pos: l.abs_pos })
+    }
+    TransformerState { layers: move layers, heads: src.heads, head_dim: src.head_dim }
+}
+
+fn KvLayerState.ensure_room(mut st: KvLayerState, heads: u64, head_dim: u64, seq: u64, context: u64) {
+    if st.len + seq <= st.cap { return }
+    let keep = if context > 1 { std.num.min(st.len, context - 1) } else { 0 }
+    if keep + seq > st.cap {
+        let new_cap = keep + seq + 256
+        let new_k = Vec.filled<f32>(heads * new_cap * head_dim, 0.0)
+        let new_v = Vec.filled<f32>(heads * new_cap * head_dim, 0.0)
+        let drop = st.len - keep
+        for h in 0..heads {
+            let old_base = h * st.cap * head_dim + drop * head_dim
+            let new_base = h * new_cap * head_dim
+            for i in 0..keep * head_dim {
+                new_k[new_base + i] = st.k[old_base + i]
+                new_v[new_base + i] = st.v[old_base + i]
+            }
+        }
+        st.k = move new_k
+        st.v = move new_v
+        st.cap = new_cap
+        st.len = keep
+        return
+    }
+    let drop = st.len - keep
+    for h in 0..heads {
+        let base = h * st.cap * head_dim
+        let src_off = drop * head_dim
+        for i in 0..keep * head_dim {
+            st.k[base + i] = st.k[base + src_off + i]
+            st.v[base + i] = st.v[base + src_off + i]
+        }
+    }
+    st.len = keep
+}
+
+fn TransformerLayer.attend(
+    l: TransformerLayer,
+    normed: [f32],
+    seq: u64,
+    d_model: u64,
+    heads: u64,
+    head_dim: u64,
+    context: u64,
+    inv_freq: [f32],
+    mut st: KvLayerState
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    if context > 0 { st.ensure_room(heads, head_dim, seq, context) }
+    let cur_cap = st.cap
+    let qkv = l.in_proj.apply(normed, seq)
+    let q = Vec.filled<f32>(seq * d_model, 0.0)
+    let k = Vec.filled<f32>(seq * d_model, 0.0)
+    for t in 0..seq {
+        let row = t * 3 * d_model
+        for j in 0..d_model {
+            q[t * d_model + j] = qkv[row + j]
+            k[t * d_model + j] = qkv[row + d_model + j]
+        }
+    }
+    apply_rope_interleaved(mut q, mut k, st.abs_pos, seq, heads, head_dim, inv_freq)
+    let past = st.len
+    for t in 0..seq {
+        let row_v = t * 3 * d_model + 2 * d_model
+        for h in 0..heads {
+            let dst = (h * cur_cap + past + t) * head_dim
+            let src = t * d_model + h * head_dim
+            for d in 0..head_dim {
+                st.k[dst + d] = k[src + d]
+                st.v[dst + d] = qkv[row_v + h * head_dim + d]
+            }
+        }
+    }
+    st.len += seq
+    st.abs_pos += seq
+    let scale = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let ctx = Vec.filled<f32>(seq * d_model, 0.0)
+    for t in 0..seq {
+        let q_pos = past + t
+        let lo = if context > 0 && q_pos + 1 > context { q_pos + 1 - context } else { 0 }
+        let n_vis = q_pos + 1 - lo
+        let scores = Vec.filled<f32>(n_vis, 0.0)
+        for h in 0..heads {
+            let q_at = t * d_model + h * head_dim
+            let kv_head = h * cur_cap * head_dim
+            for j in 0..n_vis {
+                scores[j] = dot_f32x8(q, q_at, st.k, kv_head + (lo + j) * head_dim, head_dim) * scale
+            }
+            asr.softmax(mut scores)
+            let out_at = t * d_model + h * head_dim
+            for j in 0..n_vis {
+                asr.add_scaled(mut ctx, out_at, scores[j], st.v, kv_head + (lo + j) * head_dim, head_dim)
+            }
+        }
+    }
+    l.out_proj.apply(ctx, seq)
+}
+
+fn scale_channels(mut x: [f32], scale: [f32], d: u64) {
+    if scale.len() == 0 { return }
+    let rows = x.len() / d
+    for r in 0..rows {
+        let at = r * d
+        for i in 0..d { x[at + i] = x[at + i] * scale[i] }
+    }
+}
+
+fn Transformer.forward(tr: Transformer, mut x: [f32], seq: u64, mut state: TransformerState) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cur = Vec.filled<f32>(seq * tr.d_model, 0.0)
+    for i in 0..cur.len() { cur[i] = x[i] }
+    let d = tr.d_model
+    for li in 0..tr.layers.len() {
+        let layer = tr.layers[li]
+        let normed1 = cur.clone()
+        layer_norm(mut normed1, layer.norm1_w, layer.norm1_b, 1.0e-5)
+        let attn = layer.attend(normed1, seq, d, tr.heads, tr.head_dim, tr.context, tr.inv_freq, mut state.layers[li])
+        scale_channels(mut attn, layer.ls1, d)
+        asr.add(mut cur, attn)
+        let normed2 = cur.clone()
+        layer_norm(mut normed2, layer.norm2_w, layer.norm2_b, 1.0e-5)
+        let h = layer.linear1.apply(normed2, seq)
+        gelu_erf(mut h)
+        let ff = layer.linear2.apply(h, seq)
+        scale_channels(mut ff, layer.ls2, d)
+        asr.add(mut cur, ff)
+    }
+    cur
+}
+
+// ---- Streaming Conv1d and ConvTranspose1d ----
+
+struct StreamingConv1d {
+    in_c: u64
+    out_c: u64
+    k: u64
+    dil: u64
+    prev_len: u64
+    linear: asr.Linear
+    pad_replicate: bool
+}
+
+fn StreamingConv1d.load(g: Gguf, name: str, in_c: u64, out_c: u64, k: u64, dil: u64, pad_replicate: bool) -> StreamingConv1d fails { Bad } {
+    let w = g.vec("$name.weight", out_c * in_c * k)?
+    let b = if g.has("$name.bias") { g.vec("$name.bias", out_c)? } else { [] }
+    let eff_k = (k - 1) * dil + 1
+    StreamingConv1d {
+        in_c, out_c, k, dil, prev_len: eff_k - 1,
+        linear: asr.Linear.new(w, out_c, in_c * k, move b),
+        pad_replicate
+    }
+}
+
+struct Conv1dState { prev: Vec<f32>, first: bool = true }
+
+fn StreamingConv1d.init_state(c: StreamingConv1d) -> Conv1dState {
+    Conv1dState { prev: Vec.filled<f32>(c.in_c * c.prev_len, 0.0) }
+}
+
+/// x is [in_c, t], returns [out_c, t] (stride = 1).
+fn StreamingConv1d.forward(c: StreamingConv1d, x: [f32], t: u64, mut st: Conv1dState) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t == 0 { return [] }
+    let p = c.prev_len
+    let total = p + t
+    let buf = Vec.filled<f32>(c.in_c * total, 0.0)
+    if p > 0 {
+        if c.pad_replicate && st.first {
+            for ch in 0..c.in_c {
+                let first_val = x[ch * t]
+                for i in 0..p { st.prev[ch * p + i] = first_val }
+            }
+        }
+        for ch in 0..c.in_c {
+            for i in 0..p { buf[ch * total + i] = st.prev[ch * p + i] }
+            for i in 0..t { buf[ch * total + p + i] = x[ch * t + i] }
+            for i in 0..p { st.prev[ch * p + i] = buf[ch * total + total - p + i] }
+        }
+        if c.pad_replicate { st.first = false }
+    } else {
+        for i in 0..buf.len() { buf[i] = x[i] }
+    }
+    // Gather windows [t, in_c * k]
+    let cols = c.in_c * c.k
+    let win = Vec.filled<f32>(t * cols, 0.0)
+    if c.k == 1 {
+        for ch in 0..c.in_c {
+            for ti in 0..t { win[ti * c.in_c + ch] = buf[ch * total + ti] }
+        }
+    } else {
+        for ti in 0..t {
+            let row = ti * cols
+            for ch in 0..c.in_c {
+                let ch_base = ch * total + ti
+                let dst_base = row + ch * c.k
+                for j in 0..c.k { win[dst_base + j] = buf[ch_base + j * c.dil] }
+            }
+        }
+    }
+    let y = c.linear.apply(win, t)
+    asr.transpose(y, t, c.out_c)
+}
+
+struct StreamingConvTr1d {
+    in_c: u64
+    out_c: u64
+    k: u64
+    stride: u64
+    groups: u64
+    /// Dense: asr.Linear(out_c * k, in_c). Depthwise: raw weight [in_c * k].
+    linear: Option<asr.Linear>
+    dw_weight: Vec<f32>
+    bias: Vec<f32>
+}
+
+fn StreamingConvTr1d.load(g: Gguf, name: str, in_c: u64, out_c: u64, k: u64, stride: u64, groups: u64) -> StreamingConvTr1d fails { Bad } {
+    let oc_per_g = out_c / groups
+    let w = g.vec("$name.weight", in_c * oc_per_g * k)?
+    let b = if g.has("$name.bias") { g.vec("$name.bias", out_c)? } else { [] }
+    if groups == 1 {
+        // w is [in_c, out_c * k]; transpose to [out_c * k, in_c] for Linear.
+        let wt = asr.transpose(w, in_c, out_c * k)
+        let lin = asr.Linear.new(wt, out_c * k, in_c, [])
+        return StreamingConvTr1d { in_c, out_c, k, stride, groups, linear: .Some(move lin), dw_weight: [], bias: move b }
+    }
+    StreamingConvTr1d { in_c, out_c, k, stride, groups, linear: .None, dw_weight: move w, bias: move b }
+}
+
+struct ConvTrState { partial: Vec<f32> }
+
+fn StreamingConvTr1d.init_state(c: StreamingConvTr1d) -> ConvTrState {
+    ConvTrState { partial: Vec.filled<f32>(c.out_c * (c.k - c.stride), 0.0) }
+}
+
+/// x is [in_c, t], returns [out_c, t * stride].
+fn StreamingConvTr1d.forward(c: StreamingConvTr1d, x: [f32], t: u64, mut st: ConvTrState) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t == 0 { return [] }
+    let pt = c.k - c.stride
+    let out_len = t * c.stride
+    let out = Vec.filled<f32>(c.out_c * out_len, 0.0)
+    if c.linear is .Some(lin) {
+        let xt = asr.transpose(x, c.in_c, t)
+        // z is [t, out_c * k]
+        let z = lin.apply(xt, t)
+        let new_partial = Vec.filled<f32>(c.out_c * pt, 0.0)
+        for oc in 0..c.out_c {
+            let dst_base = oc * out_len
+            let p_base = oc * pt
+            for i in 0..std.num.min(pt, out_len) { out[dst_base + i] = st.partial[p_base + i] }
+            if pt > out_len {
+                for i in out_len..pt { new_partial[p_base + i - out_len] = st.partial[p_base + i] }
+            }
+            for ti in 0..t {
+                let z_base = ti * c.out_c * c.k + oc * c.k
+                let start = ti * c.stride
+                for m in 0..c.k {
+                    let pos = start + m
+                    if pos < out_len {
+                        out[dst_base + pos] += z[z_base + m]
+                    } else {
+                        new_partial[p_base + pos - out_len] += z[z_base + m]
+                    }
+                }
+            }
+            if c.bias.len() > 0 {
+                let bv = c.bias[oc]
+                for i in 0..out_len { out[dst_base + i] += bv }
+            }
+        }
+        st.partial = move new_partial
+        return out
+    }
+    // Depthwise (groups == in_c == out_c)
+    let new_partial = Vec.filled<f32>(c.out_c * pt, 0.0)
+    for oc in 0..c.out_c {
+        let dst_base = oc * out_len
+        let p_base = oc * pt
+        let w_base = oc * c.k
+        for i in 0..std.num.min(pt, out_len) { out[dst_base + i] = st.partial[p_base + i] }
+        if pt > out_len {
+            for i in out_len..pt { new_partial[p_base + i - out_len] = st.partial[p_base + i] }
+        }
+        for ti in 0..t {
+            let xv = x[oc * t + ti]
+            let start = ti * c.stride
+            for m in 0..c.k {
+                let pos = start + m
+                if pos < out_len {
+                    out[dst_base + pos] += xv * c.dw_weight[w_base + m]
+                } else {
+                    new_partial[p_base + pos - out_len] += xv * c.dw_weight[w_base + m]
+                }
+            }
+        }
+        if c.bias.len() > 0 {
+            let bv = c.bias[oc]
+            for i in 0..out_len { out[dst_base + i] += bv }
+        }
+    }
+    st.partial = move new_partial
+    out
+}

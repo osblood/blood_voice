@@ -1,0 +1,8 @@
+/// `htts`: pure-Blood offline text to speech CLI (Phonon 31M).
+Package {
+    name: "htts"
+    entry: "htts.main"
+    deps: [
+        Dep { name: "tts", source: .Path { path: "../lib/tts" } }
+    ]
+}

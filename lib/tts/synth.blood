@@ -1,0 +1,237 @@
+/// Public API for pure-Blood Phonon 31M text-to-speech synthesis and WAV output.
+namespace tts
+
+pub const RATE: u32 = 24000
+const FADE_IN_MS: u64 = 20
+
+struct Config {
+    d_model: u64 = 512
+    num_heads: u64 = 8
+    num_layers: u64 = 6
+    dim_feedforward: u64 = 2048
+    max_period: f32 = 10000.0
+    flow_dim: u64 = 512
+    flow_depth: u64 = 6
+    ldim: u64 = 32
+    lsd_decode_steps: u64 = 1
+    eos_threshold: f32 = 4.0
+    sample_rate: u32 = 24000
+    frame_rate: f64 = 12.5
+    mimi_dim: u64 = 512
+    mimi_n_filters: u64 = 64
+    mimi_ratios: Vec<u64> = [6, 5, 4]
+    mimi_kernel_size: u64 = 7
+    mimi_last_kernel_size: u64 = 3
+    mimi_res_kernel_size: u64 = 3
+    mimi_compress: u64 = 2
+    mimi_tr_heads: u64 = 8
+    mimi_tr_layers: u64 = 2
+    mimi_tr_context: u64 = 250
+    mimi_tr_max_period: f32 = 10000.0
+    mimi_tr_ffn: u64 = 2048
+}
+
+fn Config.parse_inner(json_bytes: [u8]) -> Config fails { std.json.Bad } {
+    let cfg = Config {}
+    let root = std.json.Cursor.new(json_bytes)
+    if root.opt_field("flow_lm")? is .Some(fl) {
+        cfg.d_model = fl.u64_or("d_model", 512)?
+        cfg.num_heads = fl.u64_or("num_heads", 8)?
+        cfg.num_layers = fl.u64_or("num_layers", 6)?
+        cfg.dim_feedforward = fl.u64_or("dim_feedforward", 2048)?
+        cfg.max_period = fl.f64_or("max_period", 10000.0)?.to_f32()
+        cfg.flow_dim = fl.u64_or("flow_dim", 512)?
+        cfg.flow_depth = fl.u64_or("flow_depth", 6)?
+        cfg.ldim = fl.u64_or("ldim", 32)?
+    }
+    if root.opt_field("mimi")? is .Some(mm) {
+        cfg.sample_rate = mm.u64_or("sample_rate", 24000)?.to_u32()
+        cfg.frame_rate = mm.f64_or("frame_rate", 12.5)?
+        cfg.mimi_dim = mm.u64_or("dimension", 512)?
+        cfg.mimi_n_filters = mm.u64_or("n_filters", 64)?
+        cfg.mimi_kernel_size = mm.u64_or("kernel_size", 7)?
+        cfg.mimi_last_kernel_size = mm.u64_or("last_kernel_size", 3)?
+        cfg.mimi_res_kernel_size = mm.u64_or("residual_kernel_size", 3)?
+        cfg.mimi_compress = mm.u64_or("compress", 2)?
+        cfg.mimi_tr_heads = mm.u64_or("transformer_num_heads", 8)?
+        cfg.mimi_tr_layers = mm.u64_or("transformer_num_layers", 2)?
+        cfg.mimi_tr_context = mm.u64_or("transformer_context", 250)?
+        cfg.mimi_tr_max_period = mm.f64_or("transformer_max_period", 10000.0)?.to_f32()
+        cfg.mimi_tr_ffn = mm.u64_or("transformer_dim_feedforward", 2048)?
+        if mm.opt_field("ratios")? is .Some(rc) {
+            let rc_cur = rc
+            let ratios: Vec<u64> = []
+            while rc_cur.next_elem()? is .Some(el) { ratios.push(el.as_u64()?) }
+            if ratios.len() > 0 { cfg.mimi_ratios = move ratios }
+        }
+    }
+    cfg.lsd_decode_steps = root.u64_or("lsd_decode_steps", 1)?
+    cfg.eos_threshold = root.f64_or("eos_threshold", 4.0)?.to_f32()
+    cfg
+}
+
+fn Config.parse(json_bytes: [u8]) -> Config fails { Bad } {
+    Config.parse_inner(json_bytes) catch { std.json.Bad { .. } => fail Bad { why: "config.json: invalid json" } }
+}
+
+struct VoicePrompt {
+    frames: u64
+    primed: TransformerState
+}
+
+pub struct Models {
+    cfg: Config
+    tok: Tokenizer
+    flow_lm: FlowLM
+    mimi: MimiDecoder
+    voices: Map<str, VoicePrompt>
+}
+
+pub struct Options {
+    voice: str = "default"
+    temperature: f32 = 0.3
+    seed: u64 = 4242424242424242
+    max_tokens: u64 = 50
+    normalize: bool = true
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.read(path) catch { _ => fail Bad { why: "cannot read $path" } }
+}
+
+fn load_impl(dir: str, floats: bool) -> Models needs { std.tasks.Tasks, std.sys.Fs } fails { Bad } {
+    let cfg = Config.parse(read_file("$dir/config.json")?)?
+    let tok = Tokenizer.parse(read_file("$dir/tokenizer.json")?)?
+    let weights_path = "$dir/model.q8.gguf"
+    let g = Gguf.parse(read_file(weights_path)?, floats)?
+    let flow_lm = FlowLM.load(g, cfg)?
+    let mimi = MimiDecoder.load(g, cfg)?
+    let voices: Map<str, VoicePrompt> = Map.new()
+    let def_path = "$dir/default-voice.safetensors"
+    if (std.sys.Fs.exists(def_path) ?? false) {
+        let (frames, emb) = flow_lm.load_voice(read_file(def_path)?)?
+        let primed = flow_lm.prime_voice(frames, emb)
+        voices.insert("default", VoicePrompt { frames, primed: move primed })
+    }
+    // Load any voices in dir/voices/*.safetensors or dir/embeddings/*.safetensors
+    for sub in ["voices", "embeddings"] {
+        let vdir = "$dir/$sub"
+        if (std.sys.Fs.exists(vdir) ?? false) {
+            if (try std.sys.Fs.list(vdir)).ok() is .Some(entries) {
+                for e in entries {
+                    if e.name.ends_with(".safetensors") {
+                        let vname = e.name[0..e.name.len() - 12].clone()
+                        if !voices.contains(vname) {
+                            let (frames, emb) = flow_lm.load_voice(read_file("$vdir/${e.name}")?)?
+                            let primed = flow_lm.prime_voice(frames, emb)
+                            voices.insert(move vname, VoicePrompt { frames, primed: move primed })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Models { cfg: move cfg, tok: move tok, flow_lm: move flow_lm, mimi: move mimi, voices: move voices }
+}
+
+pub fn Models.load(dir: str) -> Models needs { std.tasks.Tasks, std.sys.Fs } fails { Bad } {
+    load_impl(dir, false)?
+}
+
+pub fn Models.load_floats(dir: str) -> Models needs { std.tasks.Tasks, std.sys.Fs } fails { Bad } {
+    load_impl(dir, true)?
+}
+
+pub fn Models.voices(m: Models) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.voices.keys_view() { out.push(k.clone()) }
+    out
+}
+
+pub fn Models.sample_rate(m: Models) -> u32 { m.cfg.sample_rate }
+
+fn apply_fade_in(mut pcm: [f32], sample_rate: u32) {
+    let fade_len = sample_rate.to_u64() * FADE_IN_MS / 1000
+    let n = std.num.min(fade_len, pcm.len())
+    for i in 0..n {
+        let t = i.to_f32() / fade_len.to_f32()
+        pcm[i] = pcm[i] * (0.5 - 0.5 * std.f32.cos(std.f32.PI * t))
+    }
+}
+
+pub fn synthesize(m: Models, text: str, voice: str = "default") -> Vec<f32> needs { std.tasks.Tasks } fails { Bad } {
+    synthesize_with(m, text, Options { voice: voice.clone() })?
+}
+
+pub fn synthesize_with(m: Models, text: str, opts: Options) -> Vec<f32> needs { std.tasks.Tasks } fails { Bad } {
+    if opts.temperature < 0.0 || std.f32.is_nan(opts.temperature) {
+        fail Bad { why: "temperature must be >= 0" }
+    }
+    let chunks = make_chunks(m.tok, text, opts.max_tokens, m.cfg.frame_rate, opts.normalize)?
+    let sqrt_temp = std.f32.sqrt(opts.temperature)
+    let rng = std.rand.seeded(opts.seed)
+    let ldim = m.flow_lm.ldim
+
+    let base_prompt: Option<view VoicePrompt> = if opts.voice != "" && opts.voice != "none" {
+        if m.voices.get_view(opts.voice) is .Some(vp) {
+            .Some(vp)
+        } else if opts.voice == "default" && m.voices.len() == 0 {
+            .None
+        } else {
+            fail Bad { why: "unknown voice: ${opts.voice}" }
+        }
+    } else {
+        .None
+    }
+
+    let all_pcm: Vec<f32> = []
+    for chunk in chunks {
+        let voice_len = if base_prompt is .Some(vp) { vp.frames } else { 0 }
+        let cap = voice_len + chunk.tokens.len() + chunk.frame_budget + 8
+        let fl_state = if base_prompt is .Some(vp) {
+            vp.primed.clone_with_cap(cap)
+        } else {
+            m.flow_lm.transformer.init_state(cap)
+        }
+        let mimi_state = m.mimi.init_state()
+
+        let t_out = m.flow_lm.prompt_text_and_bos(chunk.tokens, mut fl_state)?
+        let latents: Vec<f32> = []
+        let countdown: Option<u64> = .None
+        let step: u64 = 0
+        while step < chunk.frame_budget {
+            let (latent, is_eos) = m.flow_lm.step_latent(t_out, mut rng, sqrt_temp)
+            for v in latent { latents.push(v) }
+            if is_eos && countdown is .None { countdown = .Some(chunk.frames_after_eos) }
+            if countdown is .Some(c) {
+                if c == 0 { break }
+                countdown = .Some(c - 1)
+            }
+            step += 1
+            if step < chunk.frame_budget {
+                t_out = m.flow_lm.advance(latent, mut fl_state)
+            }
+        }
+        let n_frames = latents.len() / ldim
+        let chunk_pcm: Vec<f32> = []
+        let f_at: u64 = 0
+        while f_at < n_frames {
+            let batch = std.num.min(4u64, n_frames - f_at)
+            let part = m.mimi.decode(latents[f_at * ldim..(f_at + batch) * ldim], batch, m.flow_lm.emb_mean, m.flow_lm.emb_std, mut mimi_state)
+            chunk_pcm.append_copy(part)
+            f_at += batch
+        }
+        apply_fade_in(mut chunk_pcm, m.cfg.sample_rate)
+        all_pcm.append_copy(chunk_pcm)
+    }
+    all_pcm
+}
+
+pub fn encode_wav(samples: [f32], sample_rate: u32 = RATE) -> Vec<u8> fails { Bad } {
+    audio.encode_wav_mono_i16(samples, sample_rate) catch { _ => fail Bad { why: "failed to encode WAV" } }
+}
+
+pub fn write_wav(path: str, samples: [f32], sample_rate: u32 = RATE) needs { std.sys.Fs } fails { Bad } {
+    let bytes = encode_wav(samples, sample_rate)?
+    std.sys.Fs.write(path, bytes) catch { _ => fail Bad { why: "cannot write $path" } }
+}

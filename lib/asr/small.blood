@@ -7,7 +7,7 @@ fn nibble(b: [u8], at: u64, i: u64) -> f32 {
     ((if i % 2 == 0 { two & 15 } else { two >> 4 }).to_i32() - 8).to_f32()
 }
 
-fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits((b[at].to_u32() | (b[at + 1].to_u32() << 8)).to_u16()).to_f32() }
+pub fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits((b[at].to_u32() | (b[at + 1].to_u32() << 8)).to_u16()).to_f32() }
 
 /// Weights and offsets of a layer norm.
 struct Even { w: Vec<f32>, b: Vec<f32> }

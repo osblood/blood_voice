@@ -5,6 +5,7 @@ Package {
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "asr", source: .Path { path: "../lib/asr" } }
+        Dep { name: "tts", source: .Path { path: "../lib/tts" } }
         Dep { name: "mic", source: .Path { path: "../lib/mic" }, allow_ffi: true }
         Dep { name: "audio", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

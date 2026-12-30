@@ -17,3 +17,4 @@ __pycache__/
 # Our own: lib.own names them.
 !/lib/asr/
 !/lib/mic/
+!/lib/tts/

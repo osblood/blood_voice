@@ -1,0 +1,8 @@
+/// `tts`: pure-Blood text to speech, a port of Gradium Phonon / xn-ptts (https://github.com/gradium-ai/xn-ptts).
+Package {
+    name: "tts"
+    deps: [
+        Dep { name: "asr", source: .Path { path: "../asr" } }
+        Dep { name: "audio", source: .Blood }
+    ]
+}

@@ -49,3 +49,29 @@ let which = asr.Detector.parse(language_bytes, vad_bytes)?.detect(samples, ["en"
 ```
 
 For a microphone call `t.live(models)` first, then `push`, `next` and `preview` again and again.
+
+# Text to speech
+
+```bash
+htts "Hello from Blood OS." -o hello.wav
+hvoice speak "Hello from Blood OS." -o hello.wav
+```
+
+| Option | What it does |
+|---|---|
+| `-o, --out FILE` | output WAV path (24 kHz, 16-bit mono, default `out.wav`) |
+| `-v, --voice NAME` | voice name (default `default`) |
+| `-t, --temperature VAL` | sampling temperature (default `0.3`) |
+| `-s, --seed N` | PRNG seed (default `4242424242424242`) |
+| `-m, --model DIR` | model folder (default `~/hero/var/voice/phonon-31m-en`) |
+| `--raw` | skip English text normalization |
+| `--floats` | run Q8_0 transformer weights dequantized as 32-bit floats |
+| `--list-voices` | list available voices and exit |
+
+In Blood:
+
+```blood
+let m = tts.Models.load(dir)?
+let pcm = tts.synthesize(m, "Hello from Blood OS.", "default")?
+tts.write_wav("out.wav", pcm, tts.RATE)?
+```

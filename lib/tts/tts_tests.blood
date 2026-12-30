@@ -1,0 +1,299 @@
+/// Unit tests for pure-Blood Phonon TTS: GGUF/Safetensors parsing, tokenizer, normalization,
+/// math/conv primitives, flow step, Mimi decoder, and WAV encoding.
+namespace tts
+
+fn near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) <= tol }
+
+fn push_u16_le(mut b: Vec<u8>, v: u16) {
+    b.push((v & 255u16).to_u8())
+    b.push(((v >> 8) & 255u16).to_u8())
+}
+
+fn push_u32_le(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8) & 255u32).to_u8())
+    b.push(((v >> 16) & 255u32).to_u8())
+    b.push(((v >> 24) & 255u32).to_u8())
+}
+
+fn push_u64_le(mut b: Vec<u8>, v: u64) {
+    push_u32_le(mut b, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut b, (v >> 32).to_u32())
+}
+
+fn push_f32_le(mut b: Vec<u8>, v: f32) { push_u32_le(mut b, std.f32.to_bits(v)) }
+
+fn push_gguf_str(mut b: Vec<u8>, s: str) {
+    push_u64_le(mut b, s.len())
+    for i in 0..s.len() { b.push(s.byte(i)) }
+}
+
+test "damaged GGUF and safetensors files are refused" {
+    let bad_gguf: Vec<Vec<u8>> = [[], b"NOPE", b"GGUF\x04\x00\x00\x00", b"GGUF\x03\x00\x00\x00\x01\x00\x00\x00"]
+    for buf in bad_gguf {
+        let refused = false
+        try { let _ = Gguf.parse(buf.clone())? } catch { Bad { .. } => refused = true }
+        assert refused
+    }
+    let bad_st: Vec<Vec<u8>> = [[], b"\x02\x00\x00\x00", b"\xff\xff\xff\xff\xff\xff\xff\xff{}"]
+    for buf in bad_st {
+        let refused = false
+        try { let _ = Safetensors.parse(buf.clone())? } catch { Bad { .. } => refused = true }
+        assert refused
+    }
+}
+
+test "GGUF parses F32, BF16, and Q8_0 tensors and remaps keys" {
+    // Build a minimal GGUF v3 file with 2 tensors:
+    // 1) flow_lm.backbone.out_norm.weight (BF16, [4])
+    // 2) flow_lm.backbone.layers.0.linear1.weight (Q8_0, [2, 32])
+    let b: Vec<u8> = []
+    push_u32_le(mut b, 0x46554747u32) // magic
+    push_u32_le(mut b, 3u32)          // version
+    push_u64_le(mut b, 2u64)          // tensor_count
+    push_u64_le(mut b, 0u64)          // kv_count
+
+    // Tensor 0: BF16 [4]
+    push_gguf_str(mut b, "flow_lm.backbone.out_norm.weight")
+    push_u32_le(mut b, 1u32)
+    push_u64_le(mut b, 4u64)
+    push_u32_le(mut b, GGML_BF16)
+    push_u64_le(mut b, 0u64)
+
+    // Tensor 1: Q8_0 [2, 32] -> GGUF stores dims reversed: [32, 2]
+    push_gguf_str(mut b, "flow_lm.backbone.layers.0.linear1.weight")
+    push_u32_le(mut b, 2u32)
+    push_u64_le(mut b, 32u64)
+    push_u64_le(mut b, 2u64)
+    push_u32_le(mut b, GGML_Q8_0)
+    push_u64_le(mut b, 32u64) // aligned at 32 bytes
+
+    while b.len() % 32 != 0 { b.push(0u8) }
+    // Data 0: 4 BF16 values [1.0, -2.0, 0.5, 4.0]
+    for v in [1.0f32, -2.0, 0.5, 4.0] {
+        let bits = std.f32.to_bits(v)
+        push_u16_le(mut b, (bits >> 16).to_u16())
+    }
+    while b.len() % 32 != 0 { b.push(0u8) }
+    // Data 1: 2 rows of 32 weights -> 2 blocks of 34 bytes
+    // Row 0: scale 0.5 (f16 bits 0x3800), codes all 2 -> value 1.0
+    push_u16_le(mut b, 0x3800u16)
+    for _ in 0..32u64 { b.push(2u8) }
+    // Row 1: scale 1.0 (f16 bits 0x3C00), codes all -1 (0xFF) -> value -1.0
+    push_u16_le(mut b, 0x3C00u16)
+    for _ in 0..32u64 { b.push(0xFFu8) }
+
+    let g = Gguf.parse(move b)?
+    assert g.has("flow_lm.transformer.out_norm.weight")
+    assert g.has("flow_lm.transformer.layers.0.linear1.weight")
+    let v = g.vec("flow_lm.transformer.out_norm.weight", 4)?
+    assert near(v[0], 1.0, 1.0e-3) && near(v[1], -2.0, 1.0e-3) && near(v[2], 0.5, 1.0e-3) && near(v[3], 4.0, 1.0e-3)
+
+    let lin = g.linear("flow_lm.transformer.layers.0.linear1", false, 2, 32)?
+    provide { std.tasks.PoolTasks } {
+        let x = Vec.filled<f32>(32, 1.0)
+        let y = lin.apply(x, 1)
+        assert near(y[0], 32.0, 1.0e-2)
+        assert near(y[1], -32.0, 1.0e-2)
+    }
+}
+
+test "Safetensors parses F32 embeddings" {
+    let hdr = "{\"emb\":{\"dtype\":\"F32\",\"shape\":[1,2,2],\"data_offsets\":[0,16]}}"
+    let buf: Vec<u8> = []
+    push_u64_le(mut buf, hdr.len())
+    for i in 0..hdr.len() { buf.push(hdr.byte(i)) }
+    for v in [1.5f32, -2.5, 3.0, 0.25] { push_f32_le(mut buf, v) }
+    let st = Safetensors.parse(move buf)?
+    let (dims, data) = st.f32s("emb")?
+    assert dims == [1u64, 2, 2]
+    assert near(data[0], 1.5, 1.0e-5) && near(data[1], -2.5, 1.0e-5) && near(data[2], 3.0, 1.0e-5) && near(data[3], 0.25, 1.0e-5)
+}
+
+test "SentencePiece Unigram Viterbi tokenizes and decodes with byte fallback" {
+    let meta = std.text.from_scalar(0x2581u32)
+    // Build full 256 byte slots starting at 1
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":true,\"vocab\":[[\"<unk>\",0.0]")
+    for i in 0..256u64 {
+        b.push_str(",[\"<0x")
+        let hi = i / 16
+        let lo = i % 16
+        b.push_byte(if hi < 10 { 48u8 + hi.to_u8() } else { 55u8 + hi.to_u8() })
+        b.push_byte(if lo < 10 { 48u8 + lo.to_u8() } else { 55u8 + lo.to_u8() })
+        b.push_str(">\",0.0]")
+    }
+    // Real vocab pieces starting at index 257:
+    // 257: ▁ (-3.0), 258: ▁hello (-2.0), 259: h (-4.0), 260: ello (-3.5), 261: ▁world (-2.2), 262: . (-2.5)
+    b.push_str(",[\"")
+    b.push_str(meta)
+    b.push_str("\",-3.0],[\"")
+    b.push_str(meta)
+    b.push_str("hello\",-2.0],[\"h\",-4.0],[\"ello\",-3.5],[\"")
+    b.push_str(meta)
+    b.push_str("world\",-2.2],[\".\",-2.5]]}}")
+    let tok = Tokenizer.parse(b.view_of())?
+    let ids = tok.encode("hello world.")
+    assert ids == [258u32, 261, 262]
+    assert tok.decode(ids) == "hello world."
+
+    // Unknown char 'Z' (0x5A = 90) triggers byte fallback -> 1 + 90 = 91
+    let unk_ids = tok.encode("Z")
+    assert unk_ids == [257u32, 91u32]
+    assert tok.decode(unk_ids) == "Z"
+}
+
+test "English normalization and sentence prompt preparation" {
+    assert normalize_en("Hello, world!") == "Hello, world!"
+    assert normalize_en("user@host #15 = 1,234") == "user at host number 15 equals 1 thousand 234"
+    assert normalize_en("Price: $12.50 (approx.)") == "Price, 12 dollars and 50 cents, approximately"
+    assert normalize_en("21°C is 3.14") == "21 degrees Celsius is 3 point 14"
+    let (p1, f1) = prepare_text_prompt("hello world")
+    assert p1 == "Hello world." && f1 == 3
+    let (p2, f2) = prepare_text_prompt("one two three four five")
+    assert p2 == "One two three four five." && f2 == 1
+}
+
+test "RoPE, LayerNorm, GELU, and streaming convs match reference formulas" {
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let w: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    let b: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    layer_norm(mut x, w, b, 1.0e-5)
+    assert near(x[0] + x[1] + x[2] + x[3], 0.0, 1.0e-5)
+
+    let gx: Vec<f32> = [-2.0, 0.0, 2.0]
+    gelu_erf(mut gx)
+    assert near(gx[1], 0.0, 1.0e-6) && gx[2] > 1.9 && gx[0] < 0.0
+
+    // RoPE at pos=0 is identity; at pos=1 rotates by inv_freq
+    let q: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    let k: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    let inv = rope_inv_freq(4, 10000.0)
+    apply_rope_interleaved(mut q, mut k, 1, 1, 1, 4, inv)
+    assert near(q[0], std.f32.cos(1.0), 1.0e-5) && near(q[1], std.f32.sin(1.0), 1.0e-5)
+
+    // StreamingConv1d k=3, dil=1, identity-like kernel [0, 0, 1] -> matches causal shift
+    provide { std.tasks.PoolTasks } {
+        let conv = StreamingConv1d {
+            in_c: 1, out_c: 1, k: 3, dil: 1, prev_len: 2,
+            linear: asr.Linear.new([0.0, 1.0, 2.0], 1, 3, [0.5]),
+            pad_replicate: false
+        }
+        let st = conv.init_state()
+        let y1 = conv.forward([1.0, 2.0], 2, mut st)
+        // t=0: prev=[0,0], x[0]=1 -> 0*0 + 0*1 + 1*2 + 0.5 = 2.5
+        // t=1: [0, 1, 2] -> 0*0 + 1*1 + 2*2 + 0.5 = 5.5
+        assert near(y1[0], 2.5, 1.0e-5) && near(y1[1], 5.5, 1.0e-5)
+        let y2 = conv.forward([3.0], 1, mut st)
+        // t=2: [1, 2, 3] -> 0*1 + 1*2 + 2*3 + 0.5 = 8.5
+        assert near(y2[0], 8.5, 1.0e-5)
+    }
+}
+
+test "FlowNet step transforms noise conditioned on hidden state" {
+    provide { std.tasks.PoolTasks } {
+        let fdim: u64 = 8
+        let ldim: u64 = 4
+        let d_model: u64 = 8
+        let fn_net = FlowNet {
+            time_embeds: [],
+            cond_embed: asr.Linear.new(Vec.filled<f32>(fdim * d_model, 0.05), fdim, d_model, Vec.filled<f32>(fdim, 0.0)),
+            input_proj: asr.Linear.new(Vec.filled<f32>(fdim * ldim, 0.1), fdim, ldim, Vec.filled<f32>(fdim, 0.0)),
+            res_blocks: [ResBlock {
+                in_ln_w: Vec.filled<f32>(fdim, 1.0),
+                in_ln_b: Vec.filled<f32>(fdim, 0.0),
+                mlp0: asr.Linear.new(Vec.filled<f32>(fdim * fdim, 0.05), fdim, fdim, Vec.filled<f32>(fdim, 0.0)),
+                mlp2: asr.Linear.new(Vec.filled<f32>(fdim * fdim, 0.05), fdim, fdim, Vec.filled<f32>(fdim, 0.0)),
+                ada: asr.Linear.new(Vec.filled<f32>(3 * fdim * fdim, 0.1), 3 * fdim, fdim, Vec.filled<f32>(3 * fdim, 0.1))
+            }],
+            final_ada: asr.Linear.new(Vec.filled<f32>(2 * fdim * fdim, 0.1), 2 * fdim, fdim, Vec.filled<f32>(2 * fdim, 0.1)),
+            final_linear: asr.Linear.new(Vec.filled<f32>(ldim * fdim, 0.1), ldim, fdim, Vec.filled<f32>(ldim, 0.25)),
+            flow_dim: fdim,
+            ldim,
+            lsd_t_embs: [Vec.filled<f32>(fdim, 0.5)]
+        }
+        let noise: Vec<f32> = [0.1, -0.2, 0.3, -0.4]
+        let t_out = Vec.filled<f32>(d_model, 0.5)
+        let lat = fn_net.sample(t_out, noise)
+        assert lat.len() == ldim
+        for v in lat { assert std.f32.is_finite(v) }
+        assert !near(lat[0], noise[0], 1.0e-3)
+    }
+}
+
+test "Mimi decoder and WAV encoder produce valid 24 kHz mono WAV" {
+    provide { std.tasks.PoolTasks } {
+        // Minimal synthetic MimiDecoder (ratios [2], 1 layer) verifying streaming decode shape & WAV output
+        let dim: u64 = 16
+        let ldim: u64 = 4
+        let nf: u64 = 4
+        let mult: u64 = 2
+        let tr = Transformer {
+            layers: [TransformerLayer {
+                norm1_w: Vec.filled<f32>(dim, 1.0), norm1_b: Vec.filled<f32>(dim, 0.0),
+                in_proj: asr.Linear.new(Vec.filled<f32>(3 * dim * dim, 0.01), 3 * dim, dim, []),
+                out_proj: asr.Linear.new(Vec.filled<f32>(dim * dim, 0.01), dim, dim, []),
+                norm2_w: Vec.filled<f32>(dim, 1.0), norm2_b: Vec.filled<f32>(dim, 0.0),
+                linear1: asr.Linear.new(Vec.filled<f32>(32 * dim, 0.01), 32, dim, []),
+                linear2: asr.Linear.new(Vec.filled<f32>(dim * 32, 0.01), dim, 32, []),
+                ls1: Vec.filled<f32>(dim, 0.01), ls2: Vec.filled<f32>(dim, 0.01)
+            }],
+            d_model: dim, heads: 2, head_dim: 8, context: 16, inv_freq: rope_inv_freq(8, 10000.0)
+        }
+        let up = StreamingConvTr1d {
+            in_c: dim, out_c: dim, k: 4, stride: 2, groups: dim,
+            linear: .None, dw_weight: Vec.filled<f32>(dim * 4, 0.1), bias: []
+        }
+        let seanet = SeanetDecoder {
+            init_conv: StreamingConv1d {
+                in_c: dim, out_c: mult * nf, k: 3, dil: 1, prev_len: 2,
+                linear: asr.Linear.new(Vec.filled<f32>(mult * nf * dim * 3, 0.02), mult * nf, dim * 3, Vec.filled<f32>(mult * nf, 0.0)),
+                pad_replicate: false
+            },
+            stages: [SeanetStage {
+                upsample: StreamingConvTr1d {
+                    in_c: mult * nf, out_c: nf, k: 4, stride: 2, groups: 1,
+                    linear: .Some(asr.Linear.new(Vec.filled<f32>(nf * 4 * mult * nf, 0.05), nf * 4, mult * nf, Vec.filled<f32>(nf * 4, 0.0))),
+                    dw_weight: [], bias: Vec.filled<f32>(nf, 0.0)
+                },
+                res: ResnetBlock {
+                    conv1: StreamingConv1d {
+                        in_c: nf, out_c: nf / 2, k: 3, dil: 1, prev_len: 2,
+                        linear: asr.Linear.new(Vec.filled<f32>((nf / 2) * nf * 3, 0.02), nf / 2, nf * 3, Vec.filled<f32>(nf / 2, 0.0)),
+                        pad_replicate: false
+                    },
+                    conv2: StreamingConv1d {
+                        in_c: nf / 2, out_c: nf, k: 1, dil: 1, prev_len: 0,
+                        linear: asr.Linear.new(Vec.filled<f32>(nf * (nf / 2), 0.02), nf, nf / 2, Vec.filled<f32>(nf, 0.0)),
+                        pad_replicate: false
+                    }
+                }
+            }],
+            final_conv: StreamingConv1d {
+                in_c: nf, out_c: 1, k: 3, dil: 1, prev_len: 2,
+                linear: asr.Linear.new(Vec.filled<f32>(nf * 3, 0.1), 1, nf * 3, [0.05]),
+                pad_replicate: false
+            }
+        }
+        let mimi = MimiDecoder {
+            quant_proj: asr.Linear.new(Vec.filled<f32>(dim * ldim, 0.1), dim, ldim, []),
+            upsample: move up,
+            transformer: move tr,
+            seanet: move seanet,
+            sample_rate: RATE,
+            frame_rate: 12.5,
+            dim,
+            ldim,
+            context: 16
+        }
+        let st = mimi.init_state()
+        let latents: Vec<f32> = [0.5, -0.5, 0.25, -0.25, 0.1, 0.2, -0.1, 0.3]
+        let pcm = mimi.decode(latents, 2, Vec.filled<f32>(ldim, 0.0), Vec.filled<f32>(ldim, 1.0), mut st)
+        // 2 frames * upsample_stride(2) * seanet_ratio(2) = 8 samples
+        assert pcm.len() == 8
+        let wav = encode_wav(pcm, RATE)?
+        assert wav.len() == 44 + 8 * 2
+        assert wav[0] == 82u8 && wav[1] == 73u8 && wav[2] == 70u8 && wav[3] == 70u8 // "RIFF"
+        assert wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8 // "WAVE"
+    }
+}
