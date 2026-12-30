@@ -86,7 +86,8 @@ test "Speak asks for the language that was chosen, and Stop ends it" {
     h.model.lang = 1
     h.redraw()
     assert h.click("page/all/speak/start")
-    assert h.model.orders[0] is .Listen { lang: "nl" }
+    let ok = if h.model.orders[0] is .Listen { wish } { wish.lang == "nl" && !wish.detect && wish.names.len() == 0 } else { false }
+    assert ok
     h.model.orders = []
     h.model.hear(.Listening)
     h.redraw()
@@ -99,17 +100,75 @@ test "Speak asks for the language that was chosen, and Stop ends it" {
 
 test "words come in, and Clear takes them away" {
     let h = open("listening")
-    h.model.hear(.Words { text: "Tot ziens.", start: 24.0, end: 25.0 })
+    h.model.hear(.Text { lines: [Line { text: "Eerst dit.", start: 0.0, end: 2.0 }, Line { text: "Tot ziens.", start: 24.0, end: 25.0 }] })
     h.redraw()
-    assert h.model.lines.len() == 3 && h.model.soon == ""
-    assert h.speak("page/all/lines/line2/text").contains("Tot ziens.")
+    assert h.model.lines.len() == 2 && h.model.soon == ""
+    assert h.speak("page/all/lines/line1/text").contains("Tot ziens.")
+    h.model.hear(.Done { seconds: 25.0, ms: 900 })
+    h.redraw()
     assert h.click("page/all/tools/clear")
     assert h.model.lines.len() == 0
 }
 
 test "a problem is shown, and it is ready again" {
     let h = open("empty")
-    h.model.order(.Read { path: "/nowhere.wav", lang: "en" }, .Reading)
+    h.model.order(.Read { path: "/nowhere.wav", wish: Wish { lang: "en" } }, .Reading)
     h.model.hear(.Problem { why: "Cannot read /nowhere.wav" })
     assert h.model.doing == .Nothing && h.model.problem != ""
+}
+
+test "the language stays the chosen one, unless one asks to find it out" {
+    let h = open("empty")
+    assert !h.model.detect
+    h.model.names = "Incubaid, , Mycelium"
+    h.redraw()
+    assert h.click("page/all/langs/detect")
+    assert h.click("page/all/speak/start")
+    let ok = if h.model.orders[0] is .Listen { wish } { wish.detect && wish.names == ["Incubaid", "Mycelium"] } else { false }
+    assert ok
+    h.model.hear(.Asking)
+    assert h.model.doing == .Asking
+    h.model.hear(.Found { lang: "nl", sure: 0.97, used: true })
+    h.model.hear(.Listening)
+    assert h.model.doing == .Listening && h.model.found == "Found: Nederlands (97%)"
+    // The choice itself does not change.
+    assert h.model.code() == "en"
+}
+
+test "it finds out the language, and keeps the chosen one when it is not sure" {
+    provide { std.sys.Host } {
+        let l = load_detector(models_dir())?
+        for lang in ["en", "nl"] {
+            let sound = load_sound("${models_dir()}/test_$lang.wav")?
+            let g = l.detect(sound, ["en", "nl", "es", "it", "pt"])
+            let ok = if g is .Some(x) { x.lang == lang && x.sure > SURE } else { false }
+            assert ok
+        }
+        assert l.detect(Vec.filled<f32>(32000, 0.0), ["en", "nl"]) is .None
+    }
+}
+
+test "a cut-off model is refused at every length" {
+    provide { std.sys.Host } {
+        let par = std.compress.gzip.decompress(read_model(models_dir(), "tinypar.tpar.gz")?, 1u64 << 30)?
+        for part in 1..12u64 {
+            let refused = false
+            try { let _ = asr.Paragraphs.parse(par.slice(0, par.len() * part / 12))? } catch { asr.Bad { .. } => refused = true }
+            assert refused
+        }
+    }
+}
+
+const STORY: str = "Ik ben opgegroeid in een klein dorp vlak bij de zee. Mijn vader was visser en ging elke ochtend de deur uit voordat de zon opkwam. Door de week zagen we hem bijna niet. Op zondag nam hij ons mee op de boot, en dat zijn de mooiste herinneringen die ik heb. Dan wil ik nu iets zeggen over de begroting. We hebben ongeveer zestig procent uitgegeven van wat we voor dit jaar hadden gepland. Het meeste ging naar het nieuwe kantoor."
+
+test "a new subject is a new paragraph, and a short text is one" {
+    provide { std.sys.Host } {
+        let p = load_paragraphs(models_dir())?
+        let ws = std.text.split_whitespace(STORY)
+        let found = p.breaks(ws, "nl")
+        assert found.len() == 1
+        assert ws[found[0].word] == "Dan"
+        assert p.breaks(ws.slice(0, 30), "nl").len() == 0
+        assert p.breaks([], "nl").len() == 0
+    }
 }

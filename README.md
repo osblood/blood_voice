@@ -3,7 +3,15 @@
 Speech to text on your own computer, written in the language Blood. Speak or give it a WAV file, and read what was said.
 Nothing leaves the machine.
 
-![The window, after a Dutch and an English recording](docs/images/window.png)
+![The window, with a Dutch recording of which it found the language](docs/blood_voice_manual/img/window.png)
+
+- **Fixed language:** it writes in the language that you choose. Finding it out is an option.
+- **Paragraphs**, by itself.
+- **Names:** give it a list of names and rare words, and it spells them right more often.
+
+The manual: [what it is](docs/blood_voice_manual/01_what_it_is.md), [the window](docs/blood_voice_manual/02_use_the_window.md),
+[the command line](docs/blood_voice_manual/03_use_the_command_line.md), [how it is tested](docs/blood_voice_manual/04_how_it_is_tested.md),
+[results](docs/blood_voice_manual/05_results.md).
 
 It is a port of [tinyasr](https://github.com/dkaraush/tinyasr) (Rust) to Blood. The models are those of tinyasr.
 
@@ -14,52 +22,33 @@ Blood, and that has a layer in Objective-C and C between Blood and macOS.
 ## Start
 
 ```bash
-make models     # brings the models to ~/hero/var/voice (72 MB, once)
+make models     # brings the models to ~/hero/var/voice (77 MB, once)
 make install    # builds hvoice, and puts it in ~/hero/bin
 hvoice          # opens the window
 ```
 
 It needs Blood 0.0.26, and `blood_lib` and `poraui` beside this repo.
 
-**In the window:** choose the language, press **Speak**, and talk. What you say appears while you speak, and moves to the
-list when the sentence is over. It shows a word only when it heard it twice, so the text is about half a second behind
-you. It remembers the language. The first time, macOS asks whether the program may use the microphone.
-
-![While someone speaks (a prepared example)](docs/images/listening.png)
-
-**On the command line** it gives each word with its start and end, in seconds:
-
-```console
-$ hvoice --file talk.wav --lang nl
-0.00 0.40 Goedemorgen,
-0.68 0.72 mijn
-...
+```bash
+hvoice --file talk.wav --lang nl --paragraphs --names "Incubaid, Mycelium"
 ```
 
-With `--live` it shows what the window would show while someone speaks the file.
+## Is it right?
 
-## Languages
+`make compare` gives the same recordings to tinyasr and to blood_voice. They are of real people, in ten languages. With the
+same arithmetic on both sides, all words, all times, all languages found and all paragraphs are the same.
 
-| Model | In the window | Also in the model |
-|---|---|---|
-| `en-es-it-pt` | English, Spanish, Italian, Portuguese | |
-| `nl-sv-no-da-is-af` | Dutch | Swedish, Norwegian, Danish, Icelandic, Afrikaans (not tried yet) |
+| Compared with tinyasr | The same |
+|---|---|
+| words and times, 190 recordings in ten languages | 190 of 190 |
+| words and times with a list of names, 100 recordings | 100 of 100 |
+| which language it is, 400 questions | 400 of 400 |
+| paragraphs, 10 texts | 10 of 10 |
 
-You choose the language yourself: it does not find out which one is spoken. English words in a Dutch sentence stay English,
-and a whole English sentence too, also when Dutch is chosen: the models are made that way.
+Of the words that people read aloud, 7.2% was wrong in English and 12.4% in Dutch. tinyasr as shipped: 7.2% and 12.1%.
 
-## How good is it
-
-We compared it with tinyasr on six recordings made with computer voices: two in English, and one each in Spanish, Italian,
-Portuguese and Dutch. With the standard settings **all words are the same**. Some word times differ, by 0.12 s at most.
-
-| On an Apple M5 Max, one thread | blood_voice | tinyasr |
-|---|---|---|
-| 41.7 s of English | 1.8 s | 0.6 s |
-| 9.3 s of Dutch | 0.5 s | 0.2 s |
-| Loading a model | 0.2 s | 0.07 s |
-
-How well it understands real voices, noise and accents was not measured here; tinyasr publishes figures for its models.
+All tables are in the [results](docs/blood_voice_manual/05_results.md). blood_voice is slower than tinyasr, which uses 8-bit
+arithmetic, and still much faster than speech.
 
 ## How it works
 
@@ -78,7 +67,8 @@ model packed, and this one does not.
 | `app` | `hvoice`: the window, the command line, and the worker that keeps the window free |
 
 In `lib/asr`: `tensors` reads the model file, `matrix` is the arithmetic, `sound` the bands of tone, `speech` the VAD,
-`encoder` and `zapformer` the two encoders, `model` the search, `text` the rules of writing, and `hear` puts it together.
+`encoder` and `zapformer` the two encoders, `model` the search, `names` the words to expect, `text` the rules of writing, and
+`hear` puts it together. `language` finds out the language, and `paragraphs` makes the paragraphs.
 
 To use it in another program:
 
@@ -95,13 +85,13 @@ while t.next(models) is .Some(words) { ... }
 ```bash
 make samples    # two short recordings for the tests, by the voices of a Mac
 make check      # types, style and tests
+make compare    # against tinyasr, on real voices. Once before: make compare-setup
 ```
 
 ## Not here yet
 
 - the microphone on Linux
 - languages without spaces (Chinese, Khmer), and models with an LSTM
-- finding out which language is spoken, paragraphs, and lists of names to expect
 - 8-bit arithmetic and more threads: tinyasr is up to three times as fast
 
 Licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -18,9 +18,9 @@ check: libs ## Types, style and tests
 test: libs ## The tests. Those of the model need `make models` and `make samples`
 	@blood test --release asr && blood test --release hvoice
 
-models: ## The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and for speech (72 MB)
+models: ## The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and the small ones: speech, language, paragraphs (77 MB)
 	@mkdir -p $(MODELS)
-	@cd $(MODELS) && for f in en-es-it-pt.tzf.gz nl-sv-no-da-is-af.tzf.gz silero_vad.onnx.gz; do \
+	@cd $(MODELS) && for f in en-es-it-pt.tzf.gz nl-sv-no-da-is-af.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz; do \
 	    [ -s $$f ] || { curl -fL --retry 3 -o $$f.part $(FROM)/$$f && gzip -t < $$f.part && mv $$f.part $$f; } || exit 1; done
 	@ls -l $(MODELS)
 
@@ -37,4 +37,10 @@ samples: ## Two short recordings for the tests, by the voices of a Mac
 	@mkdir -p $(MODELS)
 	@say -v Samantha -o $(MODELS)/test_en.wav --data-format=LEI16@16000 "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
 	@say -v Xander -o $(MODELS)/test_nl.wav --data-format=LEI16@22050 "Goedemorgen. Vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
-.PHONY: samples
+.PHONY: samples compare compare-setup
+
+compare-setup: ## Once: builds tinyasr as the referee, and fetches recordings of real people (100 MB)
+	@python3 tests/referee.py && python3 tests/get_speech.py
+
+compare: build ## Compares with tinyasr on real voices, and writes docs/blood_voice_manual/05_results.md. PART="words names" for some
+	@python3 tests/compare.py $(PART)

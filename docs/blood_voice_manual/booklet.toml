@@ -1,0 +1,16 @@
+title    = "Blood Voice"
+subtitle = "Speech to text on your own computer: how to use it, and how it is tested"
+author   = "OurWorld Engineering"
+date     = "December 2026"
+template = "clean-eu"
+formats  = ["pdf", "ebook"]
+tags     = ["blood", "speech"]
+
+[input]
+sort      = "alphabetical"
+recursive = true
+
+[toc]
+enabled = true
+depth   = 2
+title   = "Blood Voice"

@@ -1,23 +1,39 @@
 /// What listens and writes, beside the window, so that the window never waits.
 namespace hvoice
 
+/// What it needs to know for a recording. The language is the one of `lang`; only with `detect` it listens first which one
+/// it is, and then `lang` is for when it is not sure.
+struct Wish { lang: str, names: Vec<str> = [], detect: bool = false }
+
 /// What the window asks.
-enum Order { Listen { lang: str }, Read { path: str, lang: str }, Stop }
+enum Order { Listen { wish: Wish }, Read { path: str, wish: Wish }, Stop }
+
+/// A paragraph, and when it was said (s).
+struct Line { text: str, start: f64, end: f64 }
 
 /// What it hears back.
 enum News {
     Loading
+    /// It listens to find out the language.
+    Asking
+    /// The language it found. `used`: it was sure enough, and writes in it.
+    Found { lang: str, sure: f32, used: bool }
     Listening
     /// How loud it is now (0 to 1), and how much it has heard (s).
     Level { level: f32, seconds: f64 }
-    /// Finished words, one piece of text.
-    Words { text: str, start: f64, end: f64 }
+    /// All that was said so far in this recording: it takes the place of the text before.
+    Text { lines: Vec<Line> }
     /// What is being said, and may still change.
     Soon { text: str }
     /// All is written: `ms` it took to write `seconds` of sound.
     Done { seconds: f64, ms: u64 }
     Problem { why: str }
 }
+
+/// It must be more sure than this to take another language than the chosen one.
+const SURE: f32 = 0.5
+/// Speech it needs to find out a language: with less it is often wrong.
+const TO_FIND: u64 = 4 * asr.RATE
 
 fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
 
@@ -32,92 +48,185 @@ fn text_of(ws: Vec<asr.Word>) -> str {
     out
 }
 
-/// Tells all that is ready.
-fn write_ready(mut t: asr.Transcription, m: asr.Models, news: std.sync.Channel<News>) {
-    while t.next(m) is .Some(ws) { tell(news, .Words { text: text_of(ws), start: ws[0].start, end: ws[ws.len() - 1].end }) }
+/// The names in a text with commas or line ends between them.
+fn names_in(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(s, ",") {
+        for name in std.text.split(part, "\n") { if std.text.trim(name) != "" { out.push(std.text.trim(name)) } }
+    }
+    out
 }
 
-/// Until the channel closes. The last models stay in memory.
+/// The text in paragraphs.
+fn in_lines(p: asr.Paragraphs, ws: Vec<asr.Word>, lang: str) -> Vec<Line> {
+    let texts: Vec<str> = []
+    for w in ws { texts.push(w.text.clone()) }
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    let ends: Vec<u64> = []
+    for b in p.breaks(texts, lang) { ends.push(b.word) }
+    ends.push(ws.len())
+    for to in ends {
+        if to > from { out.push(Line { text: text_of(ws.slice(from, to)), start: ws[from].start, end: ws[to - 1].end }) }
+        from = to
+    }
+    out
+}
+
+/// The models that are in memory: the last one that was used, and the two small ones.
+struct Shelf { dir: str, models: Option<asr.Models> = .None, known: str = "", par: Option<asr.Paragraphs> = .None, lid: Option<asr.Detector> = .None }
+
+fn Shelf.want(mut s: Shelf, lang: str, news: std.sync.Channel<News>) needs { std.sys.Fs } fails { asr.Bad } {
+    if s.par is .None { s.par = .Some(load_paragraphs(s.dir)?) }
+    if model_of(lang) == s.known { return }
+    tell(news, .Loading)
+    s.models = .None
+    s.known = ""
+    s.models = .Some(load_models(s.dir, lang)?)
+    s.known = model_of(lang)
+}
+
+/// The language of the sound when it is sure of it, and else the chosen one.
+fn Shelf.find(mut s: Shelf, sound: [f32], wish: Wish, news: std.sync.Channel<News>) -> str needs { std.sys.Fs } fails { asr.Bad } {
+    if s.lid is .None { s.lid = .Some(load_detector(s.dir)?) }
+    let .Some(l) = s.lid else { return wish.lang.clone() }
+    let all: Vec<str> = []
+    for (code, _) in LANGS { all.push(code.clone()) }
+    let .Some(g) = l.detect(sound, all) else { return wish.lang.clone() }
+    tell(news, .Found { lang: g.lang.clone(), sure: g.sure, used: g.sure > SURE })
+    if g.sure > SURE { g.lang.clone() } else { wish.lang.clone() }
+}
+
+/// Until the channel closes.
 fn work(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, mic.Queue } {
-    let models: Option<asr.Models> = .None
-    let known = ""
+    let shelf = Shelf { dir: dir.clone() }
     let next: Option<Order> = .None
     while true {
         let order = if next is .Some(o) { o.clone() } else { orders.recv() catch { std.sync.ChannelClosed => return } }
         next = .None
-        let lang = match order {
-            .Listen { lang } => lang.clone()
-            .Read { lang, .. } => lang.clone()
-            .Stop => continue
-        }
         try {
-            if model_of(lang) != known {
-                tell(news, .Loading)
-                models = .None
-                known = ""
-                models = .Some(load_models(dir, lang)?)
-                known = model_of(lang)
+            next = match order {
+                .Listen { wish } => listen(mut shelf, wish, orders, news)?
+                .Read { path, wish } => read_file(mut shelf, path, wish, orders, news)?
+                .Stop => .None
             }
-            let .Some(m) = models else { continue }
-            let t = asr.Transcription.new(m, lang)?
-            next = if order is .Read { path, .. } { read_file(path, mut t, m, orders, news)? } else { listen(mut t, m, orders, news)? }
         } catch { asr.Bad { why } => tell(news, .Problem { why: why.clone() }) }
     }
 }
 
 /// Writes a file. Another order ends it, and is given back.
-fn read_file(path: str, mut t: asr.Transcription, m: asr.Models, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs } fails { asr.Bad } {
+fn read_file(mut s: Shelf, path: str, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs } fails { asr.Bad } {
     let sound = load_sound(path)?
     let seconds = sound.len().to_f64() / asr.RATE.to_f64()
-    tell(news, .Level { level: 0.0, seconds })
+    let lang = if wish.detect { s.find(sound[0..std.num.min(sound.len(), 60 * asr.RATE)], wish, news)? } else { wish.lang.clone() }
+    s.want(lang, news)?
+    let .Some(m) = s.models else { return .None }
+    let .Some(p) = s.par else { return .None }
     let start = std.perf.now_ns()
+    let t = asr.Transcription.new(m, lang)?
+    t.expect(m, wish.names)
     t.push(sound)
     t.finish()
-    while t.next(m) is .Some(ws) {
-        tell(news, .Words { text: text_of(ws), start: ws[0].start, end: ws[ws.len() - 1].end })
-        if orders.try_recv() is .Ok(o) {
-            tell(news, .Done { seconds: t.position(), ms: since(start) / 1_000_000 })
-            return .Some(o)
+    let all: Vec<asr.Word> = []
+    let shown = start
+    let next: Option<Order> = .None
+    while next is .None {
+        let .Some(ws) = t.next(m) else { break }
+        for w in ws { all.push(w.clone()) }
+        if since(shown) > 300_000_000 {
+            tell(news, .Text { lines: in_lines(p, all, lang) })
+            shown = std.perf.now_ns()
         }
+        if orders.try_recv() is .Ok(o) { next = .Some(o) }
     }
-    tell(news, .Done { seconds, ms: since(start) / 1_000_000 })
-    .None
+    tell(news, .Text { lines: in_lines(p, all, lang) })
+    tell(news, .Done { seconds: if next is .None { seconds } else { t.position() }, ms: since(start) / 1_000_000 })
+    next
+}
+
+/// The next order, when there is one within a moment.
+fn soon(orders: std.sync.Channel<Order>) -> Option<Order> {
+    match orders.recv_timeout(60_000_000) {
+        .Ok(o) => .Some(o)
+        .Err(e) => if e is .Closed { .Some(Order.Stop) } else { .None }
+    }
+}
+
+/// How loud the sound is: 0 for -60 dB, 1 for 0 dB.
+fn loudness(x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    let db = 10.0 * std.f32.ln(sum / x.len().to_f32() + 1.0e-10) / 2.302585
+    std.f32.min(std.f32.max((db + 60.0) / 60.0, 0.0), 1.0)
 }
 
 /// Writes what the microphone hears, until there is another order.
-fn listen(mut t: asr.Transcription, m: asr.Models, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Clock, mic.Queue } fails { asr.Bad } {
+fn listen(mut s: Shelf, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
+    // First what takes time: after this one can speak at once.
+    s.want(wish.lang, news)?
+    if wish.detect && s.lid is .None { s.lid = .Some(load_detector(s.dir)?) }
     let ear = mic.Mic.start() catch { mic.Silent { code } => fail asr.Bad { why: "The microphone does not start (code $code)" } }
-    tell(news, .Listening)
+    // It is given back in every case, also when the rest fails.
+    let r = try hear(mut s, mut ear, wish, orders, news)
+    ear.stop()
+    r?
+}
+
+fn hear(mut s: Shelf, mut ear: mic.Mic, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
+    let next: Option<Order> = .None
+    let early: Vec<f32> = []
+    let lang = wish.lang.clone()
+    if wish.detect {
+        tell(news, .Asking)
+        let ask_at = TO_FIND
+        while next is .None {
+            next = soon(orders)
+            let x = ear.take()
+            if x.len() > 0 {
+                early.append_copy(x)
+                tell(news, .Level { level: loudness(x), seconds: early.len().to_f64() / asr.RATE.to_f64() })
+            }
+            if early.len() < ask_at { continue }
+            ask_at = early.len() + asr.RATE / 2
+            let enough = if s.lid is .Some(l) { l.speech(early).len() >= TO_FIND } else { true }
+            // After half a minute without enough speech it is no use to wait on.
+            if enough || early.len() > 30 * asr.RATE { break }
+        }
+        lang = s.find(early, wish, news)?
+        s.want(lang, news)?
+    }
+    let .Some(m) = s.models else { return next }
+    let .Some(p) = s.par else { return next }
+    let t = asr.Transcription.new(m, lang)?
     t.live(m)
+    t.expect(m, wish.names)
+    t.push(early)
+    tell(news, .Listening)
+    let all: Vec<asr.Word> = []
     let busy: u64 = 0
-    let heard: u64 = 0
+    let heard = early.len()
     let any = false
+    for v in early { if v != 0.0 { any = true } }
     let warned = false
     // The next look at what is being said: not before this moment, so that it never takes more than a third of the time.
     let look_at = std.perf.now_ns()
-    let next: Option<Order> = .None
     while next is .None {
-        next = match orders.recv_timeout(60_000_000) {
-            .Ok(o) => .Some(o)
-            .Err(e) => if e is .Closed { .Some(Order.Stop) } else { .None }
-        }
+        next = soon(orders)
         let x = ear.take()
         if x.len() == 0 { continue }
-        let sum: f32 = 0.0
-        for v in x { sum += v * v }
-        if sum > 0.0 { any = true }
+        for v in x { if v != 0.0 { any = true } }
         heard += x.len()
         let seconds = heard.to_f64() / asr.RATE.to_f64()
-        // From -60 dB to 0.
-        let db = 10.0 * std.f32.ln(sum / x.len().to_f32() + 1.0e-10) / 2.302585
-        tell(news, .Level { level: std.f32.min(std.f32.max((db + 60.0) / 60.0, 0.0), 1.0), seconds })
+        tell(news, .Level { level: loudness(x), seconds })
         if !any && !warned && seconds > 2.0 {
             warned = true
             tell(news, .Problem { why: "The microphone gives only silence. Allow it for this program in System Settings, Privacy & Security, Microphone." })
         }
         t.push(x)
         let start = std.perf.now_ns()
-        write_ready(mut t, m, news)
+        let before = all.len()
+        while t.next(m) is .Some(ws) { for w in ws { all.push(w.clone()) } }
+        if all.len() > before { tell(news, .Text { lines: in_lines(p, all, lang) }) }
         if start >= look_at {
             tell(news, .Soon { text: t.preview(m) })
             look_at = std.perf.now_ns() + std.num.max(300_000_000, 2 * since(start))
@@ -125,12 +234,12 @@ fn listen(mut t: asr.Transcription, m: asr.Models, orders: std.sync.Channel<Orde
         busy += since(start)
     }
     let rest = ear.take()
-    ear.stop()
     let start = std.perf.now_ns()
     heard += rest.len()
     t.push(rest)
     t.finish()
-    write_ready(mut t, m, news)
+    while t.next(m) is .Some(ws) { for w in ws { all.push(w.clone()) } }
+    tell(news, .Text { lines: in_lines(p, all, lang) })
     tell(news, .Done { seconds: heard.to_f64() / asr.RATE.to_f64(), ms: (busy + since(start)) / 1_000_000 })
     next
 }

@@ -1,0 +1,308 @@
+/// Which language is spoken: tinylid, the encoder of Whisper tiny with 78 languages. It listens only to the speech, and to
+/// 30 s of it at most. In less than 4 s of speech it is often wrong, and then `sure` is low.
+namespace asr
+
+const LID_MOST: u64 = 30 * RATE
+const LID_HZ: u64 = 201
+
+struct LidLayer { n1: Even, q: Linear, k: Linear, v: Linear, o: Linear, n2: Even, up: Linear, down: Linear }
+
+pub struct Detector {
+    codes: Vec<str>
+    /// For each language the ones close to it.
+    close: Vec<Vec<u64>>
+    d: u64
+    heads: u64
+    bands: u64
+    /// 400 samples to 201 cosines and 201 sines.
+    waves: Linear
+    mel: Linear
+    conv1: Linear
+    conv2: Linear
+    layers: Vec<LidLayer>
+    last: Even
+    pool: Linear
+    norm: Even
+    head: Linear
+    vad: Vad
+}
+
+/// A language, and how likely it is among those that were asked for (0 to 1).
+pub struct Guessed { lang: str, sure: f32 }
+
+fn Cursor.values(mut c: Cursor, b: [u8], rows: u64, cols: u64) -> Vec<f32> fails { Bad } {
+    let kind = b[c.skip(b, 1)?]
+    if c.word(b)? != rows || c.word(b)? != cols { fail Bad { why: "language model: unexpected shape" } }
+    let n = rows * cols
+    let out = Vec.with_capacity<f32>(n)
+    if kind == 0 {
+        let at = c.skip(b, 4 * n)?
+        for i in 0..n { out.push(f32_at(b, at + 4 * i)) }
+        return out
+    }
+    let group = c.word(b)?
+    if kind != 1 || group == 0 || n % group != 0 || n % 2 != 0 { fail Bad { why: "language model: unknown values" } }
+    let scales = c.skip(b, n / group * 2)?
+    let codes = c.skip(b, n / 2)?
+    for i in 0..n { out.push(nibble(b, codes, i) * half_at(b, scales + i / group * 2)) }
+    out
+}
+
+fn Cursor.layer(mut c: Cursor, b: [u8], n: u64, k: u64, bias: bool) -> Linear fails { Bad } {
+    let w = c.values(b, n, k)?
+    let o: Vec<f32> = if bias { c.values(b, n, 1)? } else { [] }
+    Linear.new(w, n, k, move o)
+}
+
+fn Cursor.norm(mut c: Cursor, b: [u8], d: u64) -> Even fails { Bad } {
+    let w = c.values(b, d, 1)?
+    let o = c.values(b, d, 1)?
+    Even { w: move w, b: move o }
+}
+
+/// The names of the other models for the same languages.
+fn renamed(code: str) -> str { if code == "ckb" { "ku-Sorani" } else if code == "kmr" { "ku-Kurmanji" } else { code.clone() } }
+
+fn waves() -> Linear {
+    let pi: f64 = 3.141592653589793
+    let w = Vec.with_capacity<f32>(2 * LID_HZ * WINDOW)
+    for part in 0..2u64 {
+        for k in 0..LID_HZ {
+            for n in 0..WINDOW {
+                let a = 2.0 * pi * (k * n % WINDOW).to_f64() / 400.0
+                let hann = 0.5 - 0.5 * std.f64.cos(2.0 * pi * n.to_f64() / 400.0)
+                w.push((hann * (if part == 0 { std.f64.cos(a) } else { std.f64.sin(a) })).to_f32())
+            }
+        }
+    }
+    Linear.new(w, 2 * LID_HZ, WINDOW, [])
+}
+
+/// From the bytes of tinylid.bin and silero_vad.onnx, packed with gzip or not.
+pub fn Detector.parse(move model: Vec<u8>, move vad: Vec<u8>) -> Detector fails { Bad } {
+    let b = unpacked(move model)?
+    if b.len() < 32 || b[0] != 0x54 || b[1] != 0x4c || b[2] != 0x49 || b[3] != 0x44 { fail Bad { why: "not a language model (tinylid)" } }
+    let c = Cursor { at: 4 }
+    if c.word(b)? != 1 { fail Bad { why: "language model: a version it does not know" } }
+    let bands = c.word(b)?
+    let d = c.word(b)?
+    let heads = c.word(b)?
+    let deep = c.word(b)?
+    let many = c.word(b)?
+    if heads == 0 || d == 0 || d % heads != 0 || d % 4 != 0 || deep > 64 || bands == 0 || bands > 1024 || d > 8192 || many == 0 || many > 4096 {
+        fail Bad { why: "language model: bad sizes" }
+    }
+    let wide: Vec<u64> = []
+    for _ in 0..deep {
+        let n = c.word(b)?
+        if n == 0 || n > 65536 { fail Bad { why: "language model: bad sizes" } }
+        wide.push(n)
+    }
+    let codes: Vec<str> = []
+    let near: Vec<Vec<str>> = []
+    for _ in 0..many {
+        let n = b[c.skip(b, 1)?].to_u64()
+        let at = c.skip(b, n)?
+        let cut = n
+        for i in 0..n { if b[at + i] == 0 && cut == n { cut = i } }
+        codes.push(renamed(std.text.from_utf8_slice(b[at..at + cut]) catch { _ => fail Bad { why: "language model: bad code" } }))
+        let rest = if cut < n { std.text.from_utf8_slice(b[at + cut + 1..at + n]) catch { _ => fail Bad { why: "language model: bad code" } } } else { "" }
+        near.push(std.text.split(rest, ","))
+    }
+    let close: Vec<Vec<u64>> = []
+    for i in 0..many {
+        let row: Vec<u64> = []
+        for name in near[i] { for j in 0..many { if j != i && codes[j] == renamed(name) { row.push(j) } } }
+        close.push(move row)
+    }
+    let at = c.skip(b, bands * LID_HZ * 4)?
+    let mel = Vec.with_capacity<f32>(bands * LID_HZ)
+    for i in 0..bands * LID_HZ { mel.push(f32_at(b, at + 4 * i)) }
+    let conv1 = c.layer(b, d, bands * 3, true)?
+    let conv2 = c.layer(b, d, d * 3, true)?
+    let layers: Vec<LidLayer> = []
+    for f in wide {
+        let n1 = c.norm(b, d)?
+        let q = c.layer(b, d, d, true)?
+        let k = c.layer(b, d, d, false)?
+        let v = c.layer(b, d, d, true)?
+        let o = c.layer(b, d, d, true)?
+        let n2 = c.norm(b, d)?
+        let up = c.layer(b, f, d, true)?
+        let down = c.layer(b, d, f, true)?
+        layers.push(LidLayer { n1: move n1, q: move q, k: move k, v: move v, o: move o, n2: move n2, up: move up, down: move down })
+    }
+    let last = c.norm(b, d)?
+    let pool = c.layer(b, 1, d, true)?
+    let norm = c.norm(b, d)?
+    let head = c.layer(b, many, d, true)?
+    if c.at != b.len() { fail Bad { why: "language model: more in the file than expected" } }
+    let ear = unpacked(move vad)?
+    Detector {
+        codes: move codes, close: move close, d, heads, bands, waves: waves(), mel: Linear.new(mel, bands, LID_HZ, []), conv1: move conv1, conv2: move conv2,
+        layers: move layers, last: move last, pool: move pool, norm: move norm, head: move head, vad: Vad.parse(ear)?
+    }
+}
+
+/// Only the speech in the sound, with 0.2 s around each stretch.
+pub fn Detector.speech(l: Detector, x: [f32]) -> Vec<f32> {
+    let heard = Heard.new()
+    let found: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    let quiet: Option<u64> = .None
+    let end: u64 = 0
+    while end + CHUNK <= x.len() {
+        let at = end
+        let p = l.vad.chunk(mut heard, x[at..at + CHUNK])
+        end = at + CHUNK
+        if start is .Some(s) {
+            if p > 0.35 { quiet = .None } else {
+                let q = quiet ?? at
+                quiet = .Some(q)
+                if end - q >= RATE / 10 {
+                    if q - s >= RATE / 4 { found.push((s, q)) }
+                    start = .None
+                    quiet = .None
+                }
+            }
+        } else if p > 0.5 {
+            start = .Some(at)
+            quiet = .None
+        }
+    }
+    if start is .Some(s) {
+        let e = quiet ?? end
+        if e - s >= RATE / 4 { found.push((s, e)) }
+    }
+    let out: Vec<f32> = []
+    let done: u64 = 0
+    for (s, e) in found {
+        let a = std.num.max(if s > RATE / 5 { s - RATE / 5 } else { 0 }, done)
+        let z = std.num.min(e + RATE / 5, x.len())
+        if z > a { out.append_copy(x[a..z].to_vec()) }
+        done = std.num.max(done, z)
+    }
+    out
+}
+
+/// Whisper's view of the sound: `bands` numbers every 10 ms.
+fn Detector.look(l: Detector, x: [f32]) -> Vec<f32> {
+    let frames = x.len() / SHIFT
+    let last = x.len().to_i64() - 1
+    let cut = Vec.with_capacity<f32>(frames * WINDOW)
+    for t in 0..frames {
+        for k in 0..WINDOW {
+            // The sound is mirrored at its ends.
+            let i = (t * SHIFT + k).to_i64() - (WINDOW / 2).to_i64()
+            if i < 0 { i = -i }
+            if i > last { i = 2 * last - i }
+            cut.push(x[std.num.clamp(i, 0, last).to_u64()])
+        }
+    }
+    let both = l.waves.apply(cut, frames)
+    let power = Vec.with_capacity<f32>(frames * LID_HZ)
+    for t in 0..frames {
+        for k in 0..LID_HZ {
+            let re = both[t * 2 * LID_HZ + k]
+            let im = both[t * 2 * LID_HZ + LID_HZ + k]
+            power.push(re * re + im * im)
+        }
+    }
+    let mel = l.mel.apply(power, frames)
+    for i in 0..mel.len() { mel[i] = ln(std.f32.max(mel[i], 1.0e-10)) * 0.4342945 }
+    let top = max_of(mel)
+    for i in 0..mel.len() { mel[i] = (std.f32.max(mel[i], top - 8.0) + 4.0) / 4.0 }
+    mel
+}
+
+/// Three moments beside each other, for a convolution. `x` has `ch` values a moment.
+fn beside(x: [f32], ch: u64, out: u64, stride: u64) -> Vec<f32> {
+    let n = x.len() / ch
+    let col = Vec.filled<f32>(out * ch * 3, 0.0)
+    for t in 0..out {
+        for j in 0..3u64 {
+            if t * stride + j == 0 || t * stride + j > n { continue }
+            let from = (t * stride + j - 1) * ch
+            for i in 0..ch { col[(t * ch + i) * 3 + j] = x[from + i] }
+        }
+    }
+    col
+}
+
+/// How likely each language is, from the speech alone.
+fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> {
+    let n = std.num.min(speech.len(), LID_MOST)
+    let x = speech[0..n].to_vec()
+    while x.len() == 0 || x.len() % (2 * SHIFT) != 0 { x.push(0.0) }
+    let frames = x.len() / SHIFT
+    let t = frames / 2
+    let valid = std.num.clamp(n / (2 * SHIFT), 1, t)
+    let h = l.conv1.apply(beside(l.look(x), l.bands, frames, 1), frames)
+    gelu(mut h)
+    let y = l.conv2.apply(beside(h, l.d, t, 2), t)
+    gelu(mut y)
+    let half = l.d / 2
+    for i in 0..half {
+        let speed = std.f64.exp(-std.f64.ln(10000.0) / (half - 1).to_f64() * i.to_f64())
+        for at in 0..t {
+            y[at * l.d + i] += std.f64.sin(at.to_f64() * speed).to_f32()
+            y[at * l.d + half + i] += std.f64.cos(at.to_f64() * speed).to_f32()
+        }
+    }
+    let scale = 1.0 / std.f32.sqrt((l.d / l.heads).to_f32())
+    for layer in l.layers {
+        let a = y.clone()
+        layer.n1.apply(mut a)
+        let q = layer.q.apply(a, t)
+        let k = layer.k.apply(a, t)
+        let v = layer.v.apply(a, t)
+        let all = Vec.with_capacity<f32>(3 * t * l.d)
+        for i in 0..t {
+            all.append_copy(q.slice(i * l.d, (i + 1) * l.d))
+            all.append_copy(k.slice(i * l.d, (i + 1) * l.d))
+            all.append_copy(v.slice(i * l.d, (i + 1) * l.d))
+        }
+        add(mut y, layer.o.apply(attend(all, t, l.d, l.heads, scale), t))
+        let f = y.clone()
+        layer.n2.apply(mut f)
+        let wide = layer.up.apply(f, t)
+        gelu(mut wide)
+        add(mut y, layer.down.apply(wide, t))
+    }
+    l.last.apply(mut y)
+    let score = l.pool.apply(y[0..valid * l.d], valid)
+    softmax(mut score)
+    let sum = Vec.filled<f32>(l.d, 0.0)
+    for i in 0..valid { add_scaled(mut sum, 0, score[i], y, i * l.d, l.d) }
+    l.norm.apply(mut sum)
+    let p = l.head.apply(sum, 1)
+    softmax(mut p)
+    p
+}
+
+/// Which of `langs` is spoken. A language that is not among them counts for the likeliest one close to it.
+/// None when there is no speech.
+pub fn Detector.detect(l: Detector, sound: [f32], langs: Vec<str>) -> Option<Guessed> {
+    let speech = l.speech(sound)
+    if speech.len() == 0 { return .None }
+    let p = l.chances(speech)
+    let other: Option<u64> = .None
+    for i in 0..l.codes.len() { if l.codes[i] == "other" { other = .Some(i) } }
+    let sum = Vec.filled<f32>(p.len(), 0.0)
+    let total: f32 = 0.0
+    for i in 0..p.len() {
+        let to: Option<u64> = if langs.contains(l.codes[i]) { .Some(i) } else {
+            let best: Option<u64> = .None
+            for j in l.close[i] { if langs.contains(l.codes[j]) && (best is .None || p[j] >= p[best ?? j]) { best = .Some(j) } }
+            if best is .Some(_) { best } else { other }
+        }
+        if to is .Some(j) {
+            sum[j] += p[i]
+            total += p[i]
+        }
+    }
+    let best: Option<u64> = .None
+    for i in 0..p.len() { if langs.contains(l.codes[i]) && (best is .None || sum[i] >= sum[best ?? i]) { best = .Some(i) } }
+    let .Some(i) = best else { return .None }
+    .Some(Guessed { lang: l.codes[i].clone(), sure: sum[i] / total })
+}

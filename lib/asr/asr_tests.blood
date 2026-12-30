@@ -76,3 +76,68 @@ test "what is not a model is refused, not trusted" {
     try { let _ = Model.parse(move bad)? } catch { Bad { why: w } => why = w.clone() }
     assert why.contains("model file")
 }
+
+/// The score of a row of outputs, with what it loses at the end.
+fn total(n: Names, row: Vec<u64>) -> f32 {
+    let at: u64 = 0
+    let sum: f32 = 0.0
+    for out in row {
+        let (to, more) = n.step(at, out)
+        at = to
+        sum += more
+    }
+    sum - n.rest(at)
+}
+
+test "a whole name keeps its bonus, and a part of one gives it back" {
+    let n = Names.of([[10, 20, 30]], 1.5)
+    assert near(total(n, [10, 20, 30, 40]), 4.5, 1.0e-5)
+    assert near(total(n, [10, 20, 40]), 0.0, 1.0e-5)
+    assert near(total(n, [10, 20]), 0.0, 1.0e-5)
+    // It goes on in another name that begins inside the first.
+    let two = Names.of([[1, 2, 3], [2, 4]], 1.0)
+    assert near(total(two, [1, 2, 4]), 2.0, 1.0e-5)
+}
+
+test "all scores at once are the same as one by one" {
+    let n = Names.of([[1, 2, 3], [2, 4], [2, 3, 5], [7, 7]], 1.3)
+    for at in 0..n.knots.len() {
+        let row = Vec.filled<f32>(9, 0.0)
+        n.weigh(at, mut row)
+        assert row[0] == 0.0
+        for k in 1..9u64 { assert near(row[k], n.step(at, k).1, 1.0e-5) }
+    }
+}
+
+test "a word is spelled in the fewest pieces" {
+    let pieces: Vec<str> = ["<blk>", "▁Avias", "▁Avia", "sales", "a", "l", "e", "s"]
+    assert spell(pieces, [0, 1, 2, 3, 4, 5, 6, 7], "Aviasales") == .Some([2, 3])
+    assert spell(pieces, [0, 1, 2, 3, 4, 5, 6, 7], "Oslo") is .None
+}
+
+test "a sentence ends at its mark, and not at three dots" {
+    assert ends_here("zee.") && ends_here("zee.»") && ends_here("(ja?)") && !ends_here("zee...") && !ends_here("zee,") && !ends_here("")
+    assert small_first("(het") && !small_first("Het") && !small_first("20")
+}
+
+test "damaged small models are refused, not trusted" {
+    let bad: Vec<Vec<u8>> = [[], b"TLID", b"TLID\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", b"TPAR4\x00\x00\x00\xff\xff\xff\xff", b"TPAR4\x00\x00\x00\x02\x00\x00\x00{}"]
+    for b in bad {
+        let refused: u64 = 0
+        try { let _ = Detector.parse(b.clone(), [])? } catch { Bad { .. } => refused += 1 }
+        try { let _ = Paragraphs.parse(b.clone())? } catch { Bad { .. } => refused += 1 }
+        assert refused == 2
+    }
+}
+
+fn at(f: u64) -> Token { Token { id: 5, frame: f, logp: 0.0 } }
+
+test "speech without words is seen, and silence is not speech" {
+    let t = Transcription { lang: 0, beam: 4, heard: Heard.new() }
+    // 4 s of speech, 4 s of silence, 4 s of speech.
+    for i in 0..300u64 { t.flags.push(i < 100 || i >= 200) }
+    assert t.hole([], 0, 300) == (200, 0)
+    assert t.hole([at(0), at(50), at(99), at(200), at(250)], 0, 300).0 <= 50
+    // Words up to 2 s, and then none.
+    assert t.hole([at(10), at(50)], 0, 300) == (150, 50)
+}

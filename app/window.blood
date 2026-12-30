@@ -3,19 +3,25 @@ namespace hvoice
 
 const LANGS: [(str, str); 5] = [("en", "English"), ("nl", "Nederlands"), ("es", "Español"), ("it", "Italiano"), ("pt", "Português")]
 
-enum Msg { Lang { nav: poraui.Navigation }, Speak, Stop, Path { text: str }, Read, Clear, Copy, Dismiss }
+enum Msg { Lang { nav: poraui.Navigation }, Speak, Stop, Path { text: str }, Names { text: str }, Detect, Read, Clear, Copy, Dismiss }
 
 @derive(Copy, Eq)
-enum Doing { Nothing, Loading, Listening, Reading }
-
-struct Line { text: str, start: f64, end: f64 }
+enum Doing { Nothing, Loading, Asking, Listening, Reading }
 
 struct Model {
     theme: poraui.theme.Theme
     lang: u64 = 0
     doing: Doing = .Nothing
-    /// The finished texts, the oldest first.
+    /// The paragraphs: those of the recordings before, and those of this one.
+    old: Vec<Line> = []
     lines: Vec<Line> = []
+    /// New text has come: the window shows its end.
+    fresh: bool = false
+    /// Names to expect, with commas between them.
+    names: str = ""
+    /// Find out the language, in place of the chosen one. Off, unless one asks for it.
+    detect: bool = false
+    found: str = ""
     soon: str = ""
     level: f32 = 0.0
     seconds: f64 = 0.0
@@ -39,21 +45,33 @@ fn Model.order(mut s: Model, move o: Order, doing: Doing) {
     s.soon = ""
     s.seconds = 0.0
     s.level = 0.0
+    s.found = ""
+    for l in s.lines { s.old.push(l.clone()) }
+    s.lines = []
     s.orders.push(move o)
 }
+
+fn Model.wish(s: Model) -> Wish { Wish { lang: s.code(), names: names_in(s.names), detect: s.detect } }
 
 /// Takes in what the worker says.
 fn Model.hear(mut s: Model, move n: News) {
     match move n {
         .Loading => {}
-        .Listening => if s.doing == .Loading { s.doing = .Listening }
+        .Asking => if s.doing == .Loading { s.doing = .Asking }
+        .Found { lang, sure, used } => {
+            let name = LANGS[place_of(lang)].1
+            let part = std.f32.round(sure * 100.0).to_u64()
+            s.found = if used { "Found: $name ($part%)" } else { "Not sure (perhaps $name, $part%): it writes in ${LANGS[s.lang].1}" }
+        }
+        .Listening => if s.doing == .Loading || s.doing == .Asking { s.doing = .Listening }
         .Level { level, seconds } => {
             s.level = level
             s.seconds = seconds
         }
-        .Words { text, start, end } => {
-            s.lines.push(Line { text: move text, start, end })
+        .Text { lines } => {
+            s.lines = move lines
             s.soon = ""
+            s.fresh = true
         }
         .Soon { text } => s.soon = move text
         .Done { seconds, ms } => {
@@ -65,7 +83,7 @@ fn Model.hear(mut s: Model, move n: News) {
         }
         .Problem { why } => {
             s.problem = move why
-            if s.doing != .Listening { s.doing = .Nothing }
+            if s.doing != .Listening && s.doing != .Asking { s.doing = .Nothing }
         }
     }
 }
@@ -86,6 +104,7 @@ fn status(s: Model) -> (str, poraui.core.Color) {
     match s.doing {
         .Nothing => if s.speed == "" { ("Ready", .Default) } else { (s.speed.clone(), .Success) }
         .Loading => ("Getting ready", .Warning)
+        .Asking => ("Which language? ${clock(s.seconds)}", .Warning)
         .Listening => ("Listening ${clock(s.seconds)}", .Danger)
         .Reading => ("Writing", .Accent)
     }
@@ -104,43 +123,49 @@ impl ui.App<Msg> for Model {
                 }
                 let items: Vec<poraui.Item> = []
                 for (code, name) in LANGS { items.push(poraui.Item { key: code.clone(), label: name.clone() }) }
-                poraui.tabs(mut v, "lang", items, s.lang, t, poraui.Tabs { disabled: busy }) { nav => .Lang { nav } }
+                v.row("langs", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                    poraui.tabs(mut v, "lang", items, s.lang, t, poraui.Tabs { disabled: busy }) { nav => .Lang { nav } }
+                    poraui.switch(mut v, "detect", "Find out", s.detect, t, poraui.Choice { disabled: busy }, .Detect)
+                }
+                let live = s.doing == .Listening || s.doing == .Loading || s.doing == .Asking
                 v.row("speak", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    if s.doing == .Listening || s.doing == .Loading {
+                    if live {
                         poraui.button(mut v, "stop", "Stop", t, poraui.Button { variant: .Danger, icon: .Some(.Square) }, .Stop)
                         poraui.meter(mut v, "level", "Loudness", s.level, t, poraui.Progress { width: 260.0, show_value: false, color: .Success })
                     } else {
                         poraui.button(mut v, "start", "Speak", t, poraui.Button { icon: .Some(.Mic), disabled: busy }, .Speak)
-                        poraui.text(mut v, "hint", "Or write what is in a WAV file:", t, poraui.Text { muted: true })
+                        poraui.input(mut v, "names", "Names to expect, with commas between them", s.names, t, poraui.Input { disabled: busy }) { move text => .Names { text } }
                     }
+                    if s.found != "" { poraui.text(mut v, "found", s.found, t, poraui.Text { muted: true }) }
                 }
-                if s.doing != .Listening && s.doing != .Loading {
+                if !live {
                     v.row("file", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                         poraui.input(mut v, "path", "Path of a WAV file", s.path, t, poraui.Input { disabled: busy }) { move text => .Path { text } }
                         poraui.button(mut v, "read", "Write it", t, poraui.Button { variant: .Secondary, icon: .Some(.FileText), disabled: s.path == "", pending: s.doing == .Reading }, .Read)
                     }
                 }
                 if s.problem != "" { poraui.alert(mut v, "problem", t, poraui.Alert { title: "That did not work", description: s.problem.clone(), color: .Danger }, .Some(.Dismiss)) }
-                if s.doing == .Listening {
-                    poraui.card(mut v, "now", t, poraui.Card { level: .Secondary }) { mut v =>
-                        poraui.text(mut v, "soon", if s.soon == "" { "Say something in ${LANGS[s.lang].1}" } else { s.soon }, t, poraui.Text { size: 18.0, muted: s.soon == "", line_height: 26.0, width: .Fill })
+                let many = s.old.len() + s.lines.len()
+                if many > 0 {
+                    v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        poraui.text(mut v, "written", "Written", t, poraui.Text { muted: true, width: .Fill })
+                        poraui.button(mut v, "copy", "Copy", t, poraui.Button { variant: .Ghost, size: .Sm, icon: .Some(.Copy) }, .Copy)
+                        poraui.button(mut v, "clear", "Clear", t, poraui.Button { variant: .Ghost, size: .Sm, icon: .Some(.Trash2), disabled: busy }, .Clear)
                     }
                 }
-                if s.lines.len() > 0 {
-                    v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        poraui.text(mut v, "written", "Written, the newest first", t, poraui.Text { muted: true, width: .Fill })
-                        poraui.button(mut v, "copy", "Copy", t, poraui.Button { variant: .Ghost, size: .Sm, icon: .Some(.Copy) }, .Copy)
-                        poraui.button(mut v, "clear", "Clear", t, poraui.Button { variant: .Ghost, size: .Sm, icon: .Some(.Trash2) }, .Clear)
-                    }
-                    v.scroll("lines", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-                        for back in 0..s.lines.len() {
-                            let i = s.lines.len() - 1 - back
-                            let l = s.lines[i].clone()
-                            v.row("line$i", ui.Box { gap: 14.0 }) { mut v =>
-                                poraui.text(mut v, "at", clock(l.start), t, poraui.Text { muted: true, width: .Fixed { pt: 44.0 }, line_height: 26.0 })
-                                poraui.text(mut v, "text", l.text, t, poraui.Text { size: 18.0, line_height: 26.0, width: .Fill })
-                            }
+                v.scroll("lines", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                    for i in 0..many {
+                        let l = if i < s.old.len() { s.old[i].clone() } else { s.lines[i - s.old.len()].clone() }
+                        v.row("line$i", ui.Box { gap: 14.0 }) { mut v =>
+                            poraui.text(mut v, "at", clock(l.start), t, poraui.Text { muted: true, width: .Fixed { pt: 44.0 }, line_height: 26.0 })
+                            poraui.text(mut v, "text", l.text, t, poraui.Text { size: 18.0, line_height: 26.0, width: .Fill })
                         }
+                    }
+                }
+                if s.doing == .Listening || s.doing == .Asking {
+                    let hint = if s.doing == .Asking { "Speak for a few seconds: it listens which language it is" } else { "Say something" }
+                    poraui.card(mut v, "now", t, poraui.Card { level: .Secondary }) { mut v =>
+                        poraui.text(mut v, "soon", if s.soon == "" { hint } else { s.soon }, t, poraui.Text { size: 18.0, muted: s.soon == "", line_height: 26.0, width: .Fill })
                     }
                 }
             }
@@ -154,8 +179,8 @@ impl ui.App<Msg> for Model {
                 if nav.from_key { cmds.focus(nav.target) }
             }
             .Speak => {
-                let lang = s.code()
-                s.order(.Listen { lang }, .Loading)
+                let wish = s.wish()
+                s.order(.Listen { wish }, .Loading)
             }
             .Stop => {
                 s.orders.push(.Stop)
@@ -163,21 +188,30 @@ impl ui.App<Msg> for Model {
             }
             .Path { text } => s.path = text.clone()
             .Read => {
-                let lang = s.code()
+                let wish = s.wish()
                 let path = s.path.trim()
-                if path != "" { s.order(.Read { path, lang }, .Reading) }
+                if path != "" { s.order(.Read { path, wish }, .Reading) }
             }
-            .Clear => s.lines = []
+            .Names { text } => s.names = text.clone()
+            .Detect => s.detect = !s.detect
+            .Clear => {
+                s.old = []
+                s.lines = []
+                s.found = ""
+            }
             .Copy => s.copy = .Some(s.all_text())
             .Dismiss => s.problem = ""
         }
     }
 }
 
+/// The paragraphs with an empty line between them.
 fn Model.all_text(s: Model) -> str {
     let out = ""
-    for l in s.lines {
-        if out != "" { out.push("\n") }
+    let all = s.old.clone()
+    for l in s.lines { all.push(l.clone()) }
+    for l in all {
+        if out != "" { out.push("\n\n") }
         out.push(l.text)
     }
     out
@@ -186,6 +220,8 @@ fn Model.all_text(s: Model) -> str {
 /// The states for pictures and tests.
 fn scene(name: str) -> Model {
     let s = Model.new()
+    s.names = "Incubaid, Mycelium"
+    if name == "empty" { s.names = "" }
     if name == "listening" {
         s.doing = .Listening
         s.lang = 1
@@ -193,13 +229,23 @@ fn scene(name: str) -> Model {
         s.seconds = 23.0
         s.soon = "Morgen gaat het regenen, maar overmorgen"
     }
+    if name == "asking" {
+        s.doing = .Asking
+        s.detect = true
+        s.level = 0.4
+        s.seconds = 3.0
+    }
     if name == "listening" || name == "written" {
         s.lines = [
             Line { text: "Goedemorgen, mijn naam is Sander.", start: 0.2, end: 2.1 }
             Line { text: "Vandaag praten we over het weer in Nederland, en omdat dat altijd verandert, duurt deze zin wat langer dan er op één regel past.", start: 2.6, end: 9.4 }
         ]
     }
-    if name == "written" { s.speed = "9.3 s of sound, written in 0.4 s" }
+    if name == "written" {
+        s.speed = "9.3 s of sound, written in 0.4 s"
+        s.detect = true
+        s.found = "Found: Nederlands (99%)"
+    }
     if name == "problem" { s.problem = "Cannot read /nowhere.wav" }
     s
 }

@@ -61,7 +61,72 @@ pub struct Transcription {
     pause: u64 = LONG
     /// The words of the last `preview`.
     last_look: Vec<str> = []
+    names: Option<Names> = .None
+    mends: bool = true
 }
+
+/// Speech without a single word, in frames, that is too long to be true: 3 s.
+const HOLE: u64 = 75
+
+/// Exactly what tinyasr does, also where that loses sentences. To compare the two.
+pub fn Transcription.as_tinyasr(mut t: Transcription) { t.mends = false }
+
+/// The words between two frames, each token with the frame in the recording.
+fn Transcription.decode(t: Transcription, m: Models, a: u64, b: u64, width: u64) -> Vec<Token> {
+    let p = t.piece(a, b)
+    let .Some(e) = m.model.listen(m.bank, p.sound, t.lang) else { return [] }
+    t.placed(m.model.search(e, t.lang, width, t.names), p.at)
+}
+
+fn Transcription.placed(_t: Transcription, move tokens: Vec<Token>, at: Vec<u64>) -> Vec<Token> {
+    for i in 0..tokens.len() { tokens[i].frame = at[std.num.min(tokens[i].frame, at.len() - 1)] }
+    tokens
+}
+
+/// The longest speech between two tokens, in frames, and where it begins.
+fn Transcription.hole(t: Transcription, tokens: Vec<Token>, a: u64, b: u64) -> (u64, u64) {
+    let best: (u64, u64) = (0, a)
+    let n: u64 = 0
+    let from = a
+    let i: u64 = 0
+    for f in a..b {
+        while i < tokens.len() && tokens[i].frame <= f {
+            n = 0
+            i += 1
+        }
+        if !t.speech_at(f) { continue }
+        if n == 0 { from = f }
+        n += 1
+        if n > best.0 { best = (n, from) }
+    }
+    best
+}
+
+/// The careful search sometimes stops in the middle, as a text without more words is likely too. Then the fast one is
+/// tried, and what is still missing is heard again from where it begins.
+fn Transcription.mended(t: Transcription, m: Models, move tokens: Vec<Token>, a: u64, b: u64) -> Vec<Token> {
+    if !t.mends || t.hole(tokens, a, b).0 <= HOLE { return tokens }
+    let best = move tokens
+    if t.beam > 1 {
+        let fast = t.decode(m, a, b, 1)
+        if t.hole(fast, a, b).0 < t.hole(best, a, b).0 { best = move fast }
+    }
+    for back in [0u64, 12, 25] {
+        let (n, from) = t.hole(best, a, b)
+        if n <= HOLE { break }
+        let start = std.num.max(if from > back { from - back } else { 0 }, a)
+        for width in [t.beam, 1] {
+            let both: Vec<Token> = []
+            for k in best { if k.frame < start { both.push(k) } }
+            for k in t.decode(m, start, b, width) { both.push(k) }
+            if t.hole(both, a, b).0 < t.hole(best, a, b).0 { best = move both }
+        }
+    }
+    best
+}
+
+/// Names and rare words that may come. They help in a search with a `beam` of 2 or more.
+pub fn Transcription.expect(mut t: Transcription, m: Models, names: Vec<str>, score: f32 = NAME_SCORE) { t.names = m.model.names(t.lang, names, score) }
 
 /// A sound in language `lang`, one of `langs`.
 pub fn Transcription.new(m: Models, lang: str, beam: u64 = BEAM) -> Transcription fails { Bad } {
@@ -98,10 +163,8 @@ pub fn Transcription.preview(mut t: Transcription, m: Models) -> str {
     if t.speech_from(m, start) is .None { return "" }
     let n = t.frames()
     t.listen_to(m, n)
-    let p = t.piece(std.num.max(if start > t.context { start - t.context } else { 0 }, t.base), n)
-    let .Some(e) = m.model.listen(m.bank, p.sound, t.lang) else { return "" }
-    let tokens = m.model.search(e, t.lang, t.beam)
-    for i in 0..tokens.len() { tokens[i].frame = p.at[std.num.min(tokens[i].frame, p.at.len() - 1)] }
+    let a = std.num.max(if start > t.context { start - t.context } else { 0 }, t.base)
+    let tokens = t.mended(m, t.decode(m, a, n, t.beam), a, n)
     let words: Vec<str> = []
     for w in words_of(m.model.pieces, tokens) { if w.t >= start.to_f64() * 0.04 - 0.02 { words.push(w.w.clone()) } }
     let out = ""
@@ -262,12 +325,13 @@ pub fn Transcription.next(mut t: Transcription, m: Models) -> Option<Vec<Word>> 
         let full = !end && b >= limit && (b < n || !t.ended)
         let last = !end && t.ended && b >= n
         let tokens: Vec<Token> = []
-        if known is .Some(e) { tokens = m.model.search(e, t.lang, t.beam) } else {
+        if known is .Some(e) { tokens = m.model.search(e, t.lang, t.beam, t.names) } else {
             let p = t.piece(std.num.max(if t.from > t.context { t.from - t.context } else { 0 }, t.base), b)
             known_at = p.at.clone()
-            if m.model.listen(m.bank, p.sound, t.lang) is .Some(e) { tokens = m.model.search(e, t.lang, t.beam) }
+            if m.model.listen(m.bank, p.sound, t.lang) is .Some(e) { tokens = m.model.search(e, t.lang, t.beam, t.names) }
         }
-        for i in 0..tokens.len() { tokens[i].frame = known_at[std.num.min(tokens[i].frame, known_at.len() - 1)] }
+        let since = std.num.max(if t.from > t.context { t.from - t.context } else { 0 }, t.base)
+        tokens = t.mended(m, t.placed(move tokens, known_at), since, b)
         // The words of the sound before this piece have been given out already.
         let ws: Vec<W> = []
         for w in words_of(m.model.pieces, tokens) { if w.t >= t.from.to_f64() * 0.04 - 0.02 { ws.push(w.clone()) } }

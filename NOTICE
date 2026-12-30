@@ -11,3 +11,8 @@ which is licensed under the Apache License, Version 2.0. It was rewritten: the c
 The models are not in this repository. `make models` brings them from tinyasr (Apache License, Version 2.0; trained
 primarily on YODAS v3 of ESPnet, CC BY 3.0). The one that hears whether there is speech is Silero VAD,
 https://github.com/snakers4/silero-vad (MIT).
+
+The models that find out the language (tinylid) and make the paragraphs (tinypar) are of tinyasr too.
+
+The recordings for `make compare` are not in this repository either. `make compare-setup` brings them from FLEURS (Google,
+CC BY 4.0) and Multilingual LibriSpeech (CC BY 4.0).

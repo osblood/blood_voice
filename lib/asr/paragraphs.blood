@@ -1,0 +1,362 @@
+/// Where a new paragraph begins: tinypar, a small model that reads the sentences. It says nothing about a text of less than
+/// 300 characters.
+namespace asr
+
+const PAR_ROWS: u64 = 8192
+const PAR_EMB: u64 = 64
+const PAR_LANG: u64 = 16
+const PAR_MORE: u64 = 15
+const PAR_IN: u64 = 223
+const PAR_D: u64 = 160
+const PAR_SIDE: u64 = 320
+/// The least characters of a text with paragraphs, and of a paragraph.
+const PAR_TEXT: u64 = 300
+const PAR_BLOCK: u64 = 180
+
+struct ParLayer { qkv: Linear, o: Linear, up: Linear, down: Linear, n1: Even, n2: Even }
+
+pub struct Paragraphs {
+    langs: Vec<str>
+    line_at: f32
+    block_at: f32
+    /// Rows of 64.
+    emb: Vec<f32>
+    lang_emb: Vec<f32>
+    first: Linear
+    first_norm: Even
+    place: Vec<f32>
+    layers: Vec<ParLayer>
+    pair_norm: Even
+    pair: Linear
+    out: Linear
+}
+
+fn no_par(what: str) -> Bad { Bad { why: "paragraph model: $what" } }
+
+@derive(std.Json)
+struct ParMeta { lang_list: Vec<str>, tau_pp: f64 = 0.34, tau_nl: f64 = 0.45 }
+
+@derive(std.Json)
+struct ParTensor { name: str, dtype: str, shape: Vec<u64>, n_packed: u64 = 0, n_scales: u64 = 0, n_bytes: u64 = 0 }
+
+@derive(std.Json)
+struct ParHead { meta: ParMeta, tensors: Vec<ParTensor> }
+
+struct ParFile { v: Map<str, Vec<f32>> }
+
+fn ParFile.want(f: ParFile, name: str, n: u64) -> Vec<f32> fails { Bad } {
+    let .Some(v) = f.v.lookup(name) else { fail no_par("no $name") }
+    if v.len() != n { fail no_par("$name has another size") }
+    v.clone()
+}
+
+fn ParFile.linear(f: ParFile, name: str, n: u64, k: u64) -> Linear fails { Bad } { Linear.new(f.want("$name.weight", n * k)?, n, k, f.want("$name.bias", n)?) }
+
+fn ParFile.norm(f: ParFile, name: str, d: u64) -> Even fails { Bad } { Even { w: f.want("$name.weight", d)?, b: f.want("$name.bias", d)? } }
+
+/// From the bytes of tinypar.tpar, packed with gzip or not.
+pub fn Paragraphs.parse(move bytes: Vec<u8>) -> Paragraphs fails { Bad } {
+    let b = unpacked(move bytes)?
+    if b.len() < 12 || b[0] != 0x54 || b[1] != 0x50 || b[2] != 0x41 || b[3] != 0x52 || b[4] != 0x34 { fail no_par("not a TPAR4 file") }
+    let size = u32_at(b, 8).to_u64()
+    if size > b.len() - 12 { fail no_par("the file is cut off") }
+    let head: ParHead = std.json.decode_bytes<ParHead>(b[12..12 + size]) catch { e => fail no_par(e.format()) }
+    let at = 12 + size
+    let f = ParFile { v: Map.new() }
+    for t in head.tensors {
+        let n: u64 = 1
+        for d in t.shape {
+            if d == 0 || d > 1_000_000 || n > 2_000_000 { fail no_par("bad sizes") }
+            n *= d
+        }
+        if n > 2_000_000 { fail no_par("bad sizes") }
+        let v = Vec.with_capacity<f32>(n)
+        if t.dtype == "q4g64" {
+            if t.n_packed < (n + 1) / 2 || t.n_scales < (n + 63) / 64 * 2 || t.n_packed > b.len() || t.n_scales > b.len() || at + t.n_packed + t.n_scales > b.len() {
+                fail no_par("the file is cut off")
+            }
+            let scales = at + t.n_packed
+            for i in 0..n { v.push(nibble(b, at, i) * half_at(b, scales + i / 64 * 2)) }
+            at = scales + t.n_scales
+        } else {
+            if t.n_bytes != 2 * n || at + t.n_bytes > b.len() { fail no_par("the file is cut off") }
+            for i in 0..n { v.push(half_at(b, at + 2 * i)) }
+            at += t.n_bytes
+        }
+        f.v.insert(t.name.clone(), move v)
+    }
+    if head.meta.lang_list.len() == 0 { fail no_par("no languages") }
+    let layers: Vec<ParLayer> = []
+    for i in 0..4u64 {
+        let p = "encoder.layers.$i"
+        layers.push(ParLayer {
+            qkv: Linear.new(f.want("$p.self_attn.in_proj_weight", 3 * PAR_D * PAR_D)?, 3 * PAR_D, PAR_D, f.want("$p.self_attn.in_proj_bias", 3 * PAR_D)?)
+            o: f.linear("$p.self_attn.out_proj", PAR_D, PAR_D)?
+            up: f.linear("$p.linear1", PAR_SIDE, PAR_D)?
+            down: f.linear("$p.linear2", PAR_D, PAR_SIDE)?
+            n1: f.norm("$p.norm1", PAR_D)?
+            n2: f.norm("$p.norm2", PAR_D)?
+        })
+    }
+    Paragraphs {
+        lang_emb: f.want("lang_emb.weight", head.meta.lang_list.len() * PAR_LANG)?
+        langs: head.meta.lang_list.clone()
+        line_at: std.num.clamp(head.meta.tau_nl.to_f32(), 0.05, 0.95)
+        // Not lower than a half: at the level in the file it makes twice as many paragraphs as people do.
+        block_at: std.num.clamp(head.meta.tau_pp.to_f32(), 0.5, 0.95)
+        emb: f.want("emb.weight", PAR_ROWS * PAR_EMB)?
+        first: f.linear("in_proj.0", PAR_D, PAR_IN)?
+        first_norm: f.norm("in_proj.1", PAR_D)?
+        place: f.want("pos_emb.weight", 64 * PAR_D)?
+        layers: move layers
+        pair_norm: f.norm("head.0", 2 * PAR_D)?
+        pair: f.linear("head.1", PAR_D, 2 * PAR_D)?
+        out: f.linear("head.3", 3, PAR_D)?
+    }
+}
+
+fn chars_of(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for (_, c) in std.text.char_indices(s) { out.push(c) }
+    out
+}
+
+fn text_from(c: [std.text.Char]) -> str {
+    let out = ""
+    for x in c { out.push_char(x) }
+    out
+}
+
+fn chinese(c: u32) -> bool { (c >= 0x3040 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) }
+
+/// Each `n` letters that stand together.
+fn grams(c: Vec<std.text.Char>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.len() >= n { for i in 0..c.len() - n + 1 { out.push(text_from(c[i..i + n])) } }
+    out
+}
+
+fn bucket(s: str) -> u64 {
+    let h: u32 = 2166136261
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u32()).wrapping_mul(16777619) }
+    h.to_u64() % PAR_ROWS
+}
+
+/// The mean of the rows of all groups of three letters.
+fn Paragraphs.bag(p: Paragraphs, s: str, mut out: Vec<f32>) {
+    let c = chars_of(" ${std.text.lower(std.text.trim(s))} ")
+    let any = false
+    for x in c { if chinese(x) { any = true } }
+    let parts = grams(c, if any { 2 } else { 3 })
+    if parts.len() == 0 { parts.push(text_from(c)) }
+    let at = out.len()
+    for _ in 0..PAR_EMB { out.push(0.0) }
+    for g in parts { add_scaled(mut out, at, 1.0, p.emb, bucket(g) * PAR_EMB, PAR_EMB) }
+    for i in at..at + PAR_EMB { out[i] /= parts.len().to_f32() }
+}
+
+/// What two sentences share, compared by groups of four letters.
+fn letters_in(s: str) -> Set<str> {
+    let low = std.text.lower(std.text.trim(s))
+    let c = chars_of(low)
+    c.truncate(220)
+    let any = false
+    for x in c { if chinese(x) { any = true } }
+    let out: Set<str> = Set.new()
+    for g in grams(c, if any { 2 } else { 4 }) { let _ = out.insert(g.clone()) }
+    if out.len() == 0 && low != "" { let _ = out.insert(low.clone()) }
+    out
+}
+
+fn words_in(s: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let cur: Vec<std.text.Char> = []
+    let all = chars_of(std.text.lower(s))
+    all.push(std.text.Char(32))
+    for c in all {
+        if std.text.is_alphanumeric(c) || c == 0x5f { cur.push(c) } else {
+            if cur.len() >= 3 { let _ = out.insert(text_from(cur)) }
+            cur = []
+        }
+    }
+    out
+}
+
+fn alike(a: Set<str>, b: Set<str>) -> f32 {
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let both: u64 = 0
+    for x in a.items_view() { if b.contains(x) { both += 1 } }
+    both.to_f32() / (a.len() + b.len() - both).to_f32()
+}
+
+fn yes(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+fn soft_gelu(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.5 * x[i] * (1.0 + tanh(0.7978845608 * (x[i] + 0.044715 * x[i] * x[i] * x[i]))) } }
+
+/// For each sentence how likely it goes on, begins a line, and begins a paragraph. At most 64 sentences.
+fn Paragraphs.chances(p: Paragraphs, sents: Vec<str>, lang: str) -> Vec<(f32, f32, f32)> {
+    let n = sents.len()
+    let code = std.text.split(lang, "-")[0].clone()
+    let id: u64 = 0
+    for i in 0..p.langs.len() { if p.langs[i] == code { id = i } }
+    let sets: Vec<Set<str>> = []
+    let words: Vec<Set<str>> = []
+    for s in sents {
+        sets.push(letters_in(s))
+        words.push(words_in(s))
+    }
+    let x = Vec.with_capacity<f32>(n * PAR_IN)
+    for i in 0..n {
+        let s = sents[i]
+        let c = chars_of(s)
+        let len = c.len()
+        p.bag(text_from(c[0..std.num.min(len, 24)]), mut x)
+        p.bag(text_from(c[0..std.num.min(len, 220)]), mut x)
+        p.bag(text_from(c[(if len > 20 { len - 20 } else { 0 })..len]), mut x)
+        let first = if len > 0 { c[0] } else { std.text.Char(32) }
+        let last = if len > 0 { c[len - 1] } else { std.text.Char(32) }
+        let digit = false
+        for v in c { if v >= 48 && v <= 57 { digit = true } }
+        let near: Vec<f32> = []
+        // With the sentence before it, and with the two and three before it together.
+        for back in 1..4u64 {
+            let u: Set<str> = Set.new()
+            for k in (if i > back { i - back } else { 0 })..i { for g in sets[k].items_view() { let _ = u.insert(g.clone()) } }
+            near.push(alike(u, sets[i]))
+        }
+        x.push(std.f32.ln(1.0 + len.to_f32()) / 5.0)
+        x.push(std.f32.ln(1.0 + std.text.split_whitespace(s).len().to_f32()) / 4.0)
+        x.push(yes(has_char("?؟？", last)))
+        x.push(yes(has_char("!！", last)))
+        x.push(yes(has_char(":", last)))
+        x.push(yes(s.ends_with("...") || s.ends_with("…")))
+        x.push(yes(digit))
+        x.push(yes(has_char("\"'«“—-", first)))
+        for v in near { x.push(v) }
+        x.push(if i + 1 < n { alike(sets[i], sets[i + 1]) } else { 0.0 })
+        x.push(if i > 0 { alike(words[i - 1], words[i]) } else { 0.0 })
+        // The length of the pause before it, and whether that is known: tinyasr does not tell it either.
+        x.push(0.0)
+        x.push(0.0)
+        for j in 0..PAR_LANG { x.push(p.lang_emb[id * PAR_LANG + j]) }
+    }
+    let h = p.first.apply(x, n)
+    p.first_norm.apply(mut h)
+    soft_gelu(mut h)
+    for i in 0..n { add_scaled(mut h, i * PAR_D, 1.0, p.place, std.num.min(i, 63) * PAR_D, PAR_D) }
+    let scale = 1.0 / std.f32.sqrt((PAR_D / 4).to_f32())
+    for l in p.layers {
+        let a = h.clone()
+        l.n1.apply(mut a)
+        add(mut h, l.o.apply(attend(l.qkv.apply(a, n), n, PAR_D, 4, scale), n))
+        let f = h.clone()
+        l.n2.apply(mut f)
+        let up = l.up.apply(f, n)
+        soft_gelu(mut up)
+        add(mut h, l.down.apply(up, n))
+    }
+    // A sentence beside the one before it.
+    let two = Vec.with_capacity<f32>(2 * n * PAR_D)
+    for i in 0..n {
+        let b = if i > 0 { i - 1 } else { 0 }
+        two.append_copy(h.slice(b * PAR_D, (b + 1) * PAR_D))
+        two.append_copy(h.slice(i * PAR_D, (i + 1) * PAR_D))
+    }
+    p.pair_norm.apply(mut two)
+    let y = p.pair.apply(two, n)
+    soft_gelu(mut y)
+    let z = p.out.apply(y, n)
+    let out: Vec<(f32, f32, f32)> = []
+    for i in 0..n {
+        softmax(mut z.slice_mut(3 * i, 3 * i + 3))
+        out.push((z[3 * i], z[3 * i + 1], z[3 * i + 2]))
+    }
+    out
+}
+
+/// Does a sentence end with this word? Not with "..."; what stands behind the mark does not count.
+fn ends_here(word: str) -> bool {
+    let c = chars_of(word)
+    while c.len() > 0 && has_char("\"'»”)]", c[c.len() - 1]) { c.truncate(c.len() - 1) }
+    let s = text_from(c)
+    if c.len() == 0 || s.ends_with("...") || s.ends_with("…") { return false }
+    has_char(".!?。？！؟।॥។៕။።։۔།", c[c.len() - 1])
+}
+
+fn small_first(word: str) -> bool {
+    for (_, c) in std.text.char_indices(word) { if std.text.is_alphabetic(c) { return std.text.upper_char(c) != c } }
+    false
+}
+
+/// A word with which something new begins: a paragraph, or else only a line.
+@derive(Copy)
+pub struct Break { word: u64, paragraph: bool }
+
+/// Where the text of `words` breaks. Give it all the words so far: what follows a sentence counts as much as what is before it.
+pub fn Paragraphs.breaks(p: Paragraphs, words: Vec<str>, lang: str) -> Vec<Break> {
+    let starts: Vec<u64> = []
+    let sents: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let cur = ""
+    let from: u64 = 0
+    let total: u64 = 0
+    for i in 0..words.len() {
+        if cur != "" { cur.push(" ") }
+        cur.push(words[i])
+        if i + 1 < words.len() && (!ends_here(words[i]) || small_first(words[i + 1])) { continue }
+        starts.push(from)
+        sizes.push(chars_of(cur).len())
+        total += sizes[sizes.len() - 1]
+        sents.push(cur.clone())
+        cur = ""
+        from = i + 1
+    }
+    let n = sents.len()
+    if n < 2 || total < PAR_TEXT { return [] }
+    // 60 sentences at a time, of which the first 4 were in the time before too.
+    let c = Vec.filled<(f32, f32, f32)>(n, (1.0, 0.0, 0.0))
+    let start: u64 = 0
+    while true {
+        let end = std.num.min(start + 60, n)
+        let part: Vec<str> = []
+        for i in start..end { part.push(sents[i].clone()) }
+        let got = p.chances(part, lang)
+        for k in (if start == 0 { 1 } else { std.num.min(4, got.len()) })..got.len() { c[start + k] = got[k] }
+        if end >= n { break }
+        start += 56
+    }
+    // 0: goes on, 1: a line, 2: a paragraph. Not one of a single sentence, or of less than 180 characters.
+    let kind = Vec.filled<u64>(n, 0)
+    let last: u64 = 0
+    for i in 1..n {
+        if c[i].1 >= p.line_at && c[i].1 >= c[i].2 {
+            kind[i] = 1
+            last = i
+        } else if c[i].2 >= p.block_at {
+            let size: u64 = 0
+            for k in last..i { size += sizes[k] }
+            if i - last >= 2 && size >= PAR_BLOCK {
+                kind[i] = 2
+                last = i
+            }
+        }
+    }
+    // After 8 sentences without a break, the likeliest place.
+    last = 0
+    let i: u64 = 1
+    while i < n {
+        if kind[i] != 0 { last = i } else if i - last >= 8 {
+            let best = last + 3
+            for j in last + 3..i + 1 { if c[j].2 > c[best].2 { best = j } }
+            if c[best].2 >= 0.22 {
+                kind[best] = 2
+                last = best
+                i = best
+            }
+        }
+        i += 1
+    }
+    let out: Vec<Break> = []
+    for k in 1..n { if kind[k] != 0 { out.push(Break { word: starts[k], paragraph: kind[k] == 2 }) } }
+    out
+}

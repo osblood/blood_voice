@@ -1,0 +1,44 @@
+/// The two small models beside the recognizer: what they share.
+namespace asr
+
+/// The code in half a byte, from -8 to 7.
+fn nibble(b: [u8], at: u64, i: u64) -> f32 {
+    let two = b[at + i / 2]
+    ((if i % 2 == 0 { two & 15 } else { two >> 4 }).to_i32() - 8).to_f32()
+}
+
+fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits((b[at].to_u32() | (b[at + 1].to_u32() << 8)).to_u16()).to_f32() }
+
+/// Weights and offsets of a layer norm.
+struct Even { w: Vec<f32>, b: Vec<f32> }
+
+/// Each row of `x` without its mean, at the same size.
+fn Even.apply(n: Even, mut x: [f32]) {
+    let d = n.w.len()
+    for r in 0..x.len() / d {
+        let at = r * d
+        let sum: f32 = 0.0
+        for i in 0..d { sum += x[at + i] }
+        let mean = sum / d.to_f32()
+        let square: f32 = 0.0
+        for i in 0..d { square += (x[at + i] - mean) * (x[at + i] - mean) }
+        let inv = 1.0 / std.f32.sqrt(square / d.to_f32() + 1.0e-5)
+        for i in 0..d { x[at + i] = (x[at + i] - mean) * inv * n.w[i] + n.b[i] }
+    }
+}
+
+/// What each of `t` moments takes from the others. `qkv` has 3 d values a moment: what it asks, what it offers, and what it says.
+fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32) -> Vec<f32> {
+    let dh = d / heads
+    let out = Vec.filled<f32>(t * d, 0.0)
+    for h in 0..heads {
+        let col = h * dh
+        let q = Vec.with_capacity<f32>(t * dh)
+        for i in 0..t { for j in 0..dh { q.push(qkv[i * 3 * d + col + j] * scale) } }
+        let att = product(q, t, Packed.rows(qkv, t, dh, 3 * d, d + col), [])
+        for i in 0..t { softmax(mut att.slice_mut(i * t, (i + 1) * t)) }
+        let got = product(att, t, Packed.cols(qkv, t, dh, 3 * d, 2 * d + col), [])
+        for i in 0..t { for j in 0..dh { out[i * d + col + j] = got[i * dh + j] } }
+    }
+    out
+}

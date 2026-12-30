@@ -304,8 +304,8 @@ fn Model.greedy(m: Model, e: Meaning, lang: u64) -> Vec<Token> {
     toks
 }
 
-/// A text so far, and how likely it is.
-struct Guess { toks: Vec<Token>, dec: Vec<f32>, logp: f32 }
+/// A text so far, how likely it is, and where it is in a name.
+struct Guess { toks: Vec<Token>, dec: Vec<f32>, logp: f32, name: u64 = 0 }
 
 /// A guess with one token more (or, with token 0, as it is).
 @derive(Copy)
@@ -321,7 +321,7 @@ fn same(a: Vec<Token>, b: Vec<Token>) -> bool {
 }
 
 /// Keeps the `width` likeliest texts at each frame. Two ways to the same text count together.
-fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
+fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
     let enc = m.join_enc.apply(e.v, e.t)
     let out = m.join_out[lang].l.n()
     let guesses: Vec<Guess> = []
@@ -335,8 +335,10 @@ fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
             let row = logits[g * out..(g + 1) * out]
             let sum = log_sum(row)
             let base = guesses[g].logp
+            let more = row.to_vec()
+            if names is .Some(l) { l.weigh(guesses[g].name, mut more) }
             for k in 0..out {
-                let score = base + row[k] - sum
+                let score = base + more[k] - sum
                 if top.len() == width && !(score > top[width - 1].score) { continue }
                 top.push(Next { score, guess: g, token: k, logp: row[k] - sum })
                 let i = top.len() - 1
@@ -363,10 +365,13 @@ fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
             }
             if known { continue }
             let dec = if id == 0 { guesses[n.guess].dec.clone() } else { m.after(toks, lang) }
-            next.push(Guess { toks: move toks, dec: move dec, logp: n.score })
+            let name = guesses[n.guess].name
+            if id != 0 { if names is .Some(l) { name = l.step(name, n.token).0 } }
+            next.push(Guess { toks: move toks, dec: move dec, logp: n.score, name })
         }
         guesses = move next
     }
+    if names is .Some(l) { for i in 0..guesses.len() { guesses[i].logp -= l.rest(guesses[i].name) } }
     let best: u64 = 0
     for i in 1..guesses.len() { if guesses[i].logp >= guesses[best].logp { best = i } }
     guesses[best].toks.clone()
@@ -433,7 +438,7 @@ fn keep_best(mut top: Vec<Next>, n: Next, width: u64) {
 }
 
 /// `beam` for a model that says how many frames each token lasts: guesses wait at the frame where they go on.
-fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
+fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
     let enc = m.join_enc.apply(e.v, e.t)
     let out = m.join_out[lang].l.n()
     let long_n = lasts.n()
@@ -464,15 +469,17 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64) -
                 let sum = log_sum(row)
                 let long_sum = log_sum(long)
                 let top: Vec<Next> = []
+                let more = row.to_vec()
+                if names is .Some(l) { l.weigh(g.name, mut more) }
                 for k in 0..out {
-                    if top.len() < width || row[k] - sum > top[width - 1].score { keep_best(mut top, Next { score: row[k] - sum, guess: 0, token: k, logp: 0.0 }, width) }
+                    if top.len() < width || more[k] - sum > top[width - 1].score { keep_best(mut top, Next { score: more[k] - sum, guess: 0, token: k, logp: row[k] - sum }, width) }
                 }
                 // Here `guess` is the number of frames.
                 let ways: Vec<Next> = []
                 for n in top {
                     for d in 0..long_n {
                         if d == 0 && m.join_out[lang].ids[n.token] == 0 { continue }
-                        keep_best(mut ways, Next { score: g.logp + n.score + long[d] - long_sum, guess: d, token: n.token, logp: n.score }, width)
+                        keep_best(mut ways, Next { score: g.logp + n.score + long[d] - long_sum, guess: d, token: n.token, logp: n.logp }, width)
                     }
                 }
                 for n in ways {
@@ -482,6 +489,7 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64) -
                     if id != 0 {
                         next.toks.push(Token { id, frame, logp: n.logp })
                         next.dec = []
+                        if names is .Some(l) { next.name = l.step(g.name, n.token).0 }
                     }
                     if n.guess == 0 { join_guess(mut stay, move next) } else { join_guess(mut waiting[std.num.min(frame + n.guess, e.t)], move next) }
                 }
@@ -492,14 +500,16 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64) -
     }
     let done = waiting[e.t].clone()
     if done.len() == 0 { return [] }
+    if names is .Some(l) { for i in 0..done.len() { done[i].logp -= l.rest(done[i].name) } }
     let best: u64 = 0
     for i in 1..done.len() { if done[i].logp >= done[best].logp { best = i } }
     done[best].toks.clone()
 }
 
-fn Model.search(m: Model, e: Meaning, lang: u64, width: u64) -> Vec<Token> {
-    if m.lasts is .Some(l) { return if width > 1 { m.beam_long(l, e, lang, width) } else { m.greedy_long(l, e, lang) } }
-    if width > 1 { m.beam(e, lang, width) } else { m.greedy(e, lang) }
+/// The names count only for a `width` of more than 1.
+fn Model.search(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
+    if m.lasts is .Some(l) { return if width > 1 { m.beam_long(l, e, lang, width, names) } else { m.greedy_long(l, e, lang) } }
+    if width > 1 { m.beam(e, lang, width, names) } else { m.greedy(e, lang) }
 }
 
 /// How likely it is that the speaker has finished. None when the model cannot say.
@@ -507,5 +517,5 @@ fn Model.finished(m: Model, e: Meaning, lang: u64) -> Option<f32> {
     let .Some(head) = m.head else { return .None }
     let n = std.num.min(e.t, HEAD_FRAMES)
     let d = m.enc_d
-    .Some(head.chance(e.v[(e.t - n) * d..e.t * d], n, m.recall(m.search(e, lang, 1), true)))
+    .Some(head.chance(e.v[(e.t - n) * d..e.t * d], n, m.recall(m.search(e, lang, 1, .None), true)))
 }
