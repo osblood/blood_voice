@@ -9,12 +9,14 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 | Dutch | 40 | 40 of 40 | 40 of 40 | 12.4% | 12.1% |
 | English | 40 | 40 of 40 | 40 of 40 | 7.2% | 7.2% |
 | Portuguese | 20 | 20 of 20 | 20 of 20 | 9.6% | 9.6% |
+| Spanish | 20 | 20 of 20 | 20 of 20 | 6.6% | 6.0% |
+| Italian | 20 | 20 of 20 | 20 of 20 | 18.7% | 18.6% |
 | Swedish | 10 | 10 of 10 | 10 of 10 | 17.5% | 17.5% |
 | Danish | 10 | 10 of 10 | 10 of 10 | 15.7% | 15.7% |
 | Norwegian | 10 | 10 of 10 | 10 of 10 | 7.6% | 7.6% |
 | Icelandic | 10 | 10 of 10 | 10 of 10 | 11.0% | 11.0% |
 | Afrikaans | 10 | 10 of 10 | 10 of 10 | 10.4% | 10.8% |
-| **All** | 150 | **150 of 150** | **150 of 150** | 10.6% | 10.6% |
+| **All** | 190 | **190 of 190** | **190 of 190** | 11.2% | 11.1% |
 
 ## The words, with the fast search (`--beam 1`)
 
@@ -23,12 +25,14 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 | Dutch | 40 | 40 of 40 | 40 of 40 | 13.1% | 13.2% |
 | English | 40 | 40 of 40 | 40 of 40 | 7.7% | 7.5% |
 | Portuguese | 20 | 20 of 20 | 20 of 20 | 10.2% | 10.0% |
+| Spanish | 20 | 20 of 20 | 20 of 20 | 5.4% | 5.4% |
+| Italian | 20 | 20 of 20 | 20 of 20 | 19.6% | 20.0% |
 | Swedish | 10 | 10 of 10 | 10 of 10 | 18.4% | 18.4% |
 | Danish | 10 | 10 of 10 | 10 of 10 | 15.7% | 15.1% |
 | Norwegian | 10 | 10 of 10 | 10 of 10 | 7.6% | 7.6% |
 | Icelandic | 10 | 10 of 10 | 10 of 10 | 13.2% | 12.8% |
 | Afrikaans | 10 | 10 of 10 | 10 of 10 | 10.8% | 10.4% |
-| **All** | 150 | **150 of 150** | **150 of 150** | 11.3% | 11.2% |
+| **All** | 190 | **190 of 190** | **190 of 190** | 11.7% | 11.6% |
 
 ## One long recording
 
@@ -44,15 +48,17 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 | Dutch | 40 of 40 | 40 of 40 | 96 of 120 | 111 of 120 | 12.4% | 10.2% |
 | English | 40 of 40 | 40 of 40 | 113 of 120 | 114 of 120 | 7.2% | 6.9% |
 | Portuguese | 20 of 20 | 20 of 20 | 56 of 60 | 56 of 60 | 9.6% | 9.6% |
+| Spanish | 20 of 20 | 20 of 20 | 54 of 60 | 54 of 60 | 6.6% | 6.6% |
+| Italian | 20 of 20 | 20 of 20 | 42 of 60 | 42 of 60 | 18.7% | 18.7% |
 
 ## Finding out the language
 
 | What it hears | Same answer | Right | More than 50% sure | Right when it is that sure |
 | --- | --- | --- | --- | --- |
-| The first 2 s | 100 of 100 | 87.0% | 59.0% | 100.0% |
-| The first 4 s | 100 of 100 | 95.0% | 87.0% | 100.0% |
-| The first 6 s | 100 of 100 | 99.0% | 96.0% | 100.0% |
-| All of it | 100 of 100 | 100.0% | 99.0% | 100.0% |
+| The first 2 s | 140 of 140 | 84.3% | 61.4% | 97.7% |
+| The first 4 s | 140 of 140 | 93.6% | 86.4% | 99.2% |
+| The first 6 s | 140 of 140 | 98.6% | 93.6% | 100.0% |
+| All of it | 140 of 140 | 99.3% | 96.4% | 100.0% |
 
 ## Paragraphs
 
@@ -63,6 +69,8 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 | Dutch, loose sentences | 903 | 11 | yes |
 | English, loose sentences | 812 | 11 | yes |
 | Portuguese, loose sentences | 471 | 8 | yes |
+| Spanish, loose sentences | 676 | 9 | yes |
+| Italian, loose sentences | 680 | 8 | yes |
 | Swedish, loose sentences | 218 | 3 | yes |
 | Danish, loose sentences | 169 | 2 | yes |
 | Norwegian, loose sentences | 211 | 3 | yes |
@@ -71,4 +79,9 @@ Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change
 
 ## Speed
 
-Not measured yet.
+|  | blood_voice, all cores | tinyasr as shipped, 1 core | tinyasr, 6 cores |
+| --- | --- | --- | --- |
+| Dutch, 6.6 minutes | 8.5 s (47 times as fast as speech) | 8.9 s (45 times as fast as speech) | 3.5 s (112 times as fast as speech) |
+| Loading the model for Dutch | 0.21 s | 0.08 s | 0.08 s |
+| English, 5.9 minutes | 3.2 s (112 times as fast as speech) | 3.2 s (112 times as fast as speech) | 1.4 s (248 times as fast as speech) |
+| Loading the model for English | 0.17 s | 0.07 s | 0.06 s |

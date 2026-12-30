@@ -47,8 +47,9 @@ same arithmetic on both sides, all words, all times, all languages found and all
 
 Of the words that people read aloud, 7.2% was wrong in English and 12.4% in Dutch. tinyasr as shipped: 7.2% and 12.1%.
 
-All tables are in the [results](docs/blood_voice_manual/05_results.md). blood_voice is slower than tinyasr, which uses 8-bit
-arithmetic, and still much faster than speech.
+All tables are in the [results](docs/blood_voice_manual/05_results.md). On an Apple M5 Max a minute of Dutch takes 1.3
+seconds and a minute of English 0.5. That is on all cores, and as fast as tinyasr on one. With 6 cores tinyasr, which uses
+8-bit arithmetic, is more than twice as fast.
 
 ## How it works
 
@@ -92,6 +93,6 @@ make compare    # against tinyasr, on real voices. Once before: make compare-set
 
 - the microphone on Linux
 - languages without spaces (Chinese, Khmer), and models with an LSTM
-- 8-bit arithmetic and more threads: tinyasr is up to three times as fast
+- 8-bit arithmetic: with as many cores, tinyasr is more than twice as fast
 
 Licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).

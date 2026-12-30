@@ -194,7 +194,7 @@ fn yes(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
 fn soft_gelu(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.5 * x[i] * (1.0 + tanh(0.7978845608 * (x[i] + 0.044715 * x[i] * x[i] * x[i]))) } }
 
 /// For each sentence how likely it goes on, begins a line, and begins a paragraph. At most 64 sentences.
-fn Paragraphs.chances(p: Paragraphs, sents: Vec<str>, lang: str) -> Vec<(f32, f32, f32)> {
+fn Paragraphs.chances(p: Paragraphs, sents: Vec<str>, lang: str) -> Vec<(f32, f32, f32)> needs { std.tasks.Tasks } {
     let n = sents.len()
     let code = std.text.split(lang, "-")[0].clone()
     let id: u64 = 0
@@ -293,7 +293,7 @@ fn small_first(word: str) -> bool {
 pub struct Break { word: u64, paragraph: bool }
 
 /// Where the text of `words` breaks. Give it all the words so far: what follows a sentence counts as much as what is before it.
-pub fn Paragraphs.breaks(p: Paragraphs, words: Vec<str>, lang: str) -> Vec<Break> {
+pub fn Paragraphs.breaks(p: Paragraphs, words: Vec<str>, lang: str) -> Vec<Break> needs { std.tasks.Tasks } {
     let starts: Vec<u64> = []
     let sents: Vec<str> = []
     let sizes: Vec<u64> = []

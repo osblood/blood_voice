@@ -58,7 +58,7 @@ fn names_in(s: str) -> Vec<str> {
 }
 
 /// The text in paragraphs.
-fn in_lines(p: asr.Paragraphs, ws: Vec<asr.Word>, lang: str) -> Vec<Line> {
+fn in_lines(p: asr.Paragraphs, ws: Vec<asr.Word>, lang: str) -> Vec<Line> needs { std.tasks.Tasks } {
     let texts: Vec<str> = []
     for w in ws { texts.push(w.text.clone()) }
     let out: Vec<Line> = []
@@ -87,7 +87,7 @@ fn Shelf.want(mut s: Shelf, lang: str, news: std.sync.Channel<News>) needs { std
 }
 
 /// The language of the sound when it is sure of it, and else the chosen one.
-fn Shelf.find(mut s: Shelf, sound: [f32], wish: Wish, news: std.sync.Channel<News>) -> str needs { std.sys.Fs } fails { asr.Bad } {
+fn Shelf.find(mut s: Shelf, sound: [f32], wish: Wish, news: std.sync.Channel<News>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { asr.Bad } {
     if s.lid is .None { s.lid = .Some(load_detector(s.dir)?) }
     let .Some(l) = s.lid else { return wish.lang.clone() }
     let all: Vec<str> = []
@@ -98,7 +98,7 @@ fn Shelf.find(mut s: Shelf, sound: [f32], wish: Wish, news: std.sync.Channel<New
 }
 
 /// Until the channel closes.
-fn work(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, mic.Queue } {
+fn work(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, mic.Queue } {
     let shelf = Shelf { dir: dir.clone() }
     let next: Option<Order> = .None
     while true {
@@ -115,7 +115,7 @@ fn work(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>)
 }
 
 /// Writes a file. Another order ends it, and is given back.
-fn read_file(mut s: Shelf, path: str, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs } fails { asr.Bad } {
+fn read_file(mut s: Shelf, path: str, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.tasks.Tasks, std.sys.Fs } fails { asr.Bad } {
     let sound = load_sound(path)?
     let seconds = sound.len().to_f64() / asr.RATE.to_f64()
     let lang = if wish.detect { s.find(sound[0..std.num.min(sound.len(), 60 * asr.RATE)], wish, news)? } else { wish.lang.clone() }
@@ -161,7 +161,7 @@ fn loudness(x: [f32]) -> f32 {
 }
 
 /// Writes what the microphone hears, until there is another order.
-fn listen(mut s: Shelf, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
+fn listen(mut s: Shelf, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
     // First what takes time: after this one can speak at once.
     s.want(wish.lang, news)?
     if wish.detect && s.lid is .None { s.lid = .Some(load_detector(s.dir)?) }
@@ -172,7 +172,7 @@ fn listen(mut s: Shelf, wish: Wish, orders: std.sync.Channel<Order>, news: std.s
     r?
 }
 
-fn hear(mut s: Shelf, mut ear: mic.Mic, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
+fn hear(mut s: Shelf, mut ear: mic.Mic, wish: Wish, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Order> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, mic.Queue } fails { asr.Bad } {
     let next: Option<Order> = .None
     let early: Vec<f32> = []
     let lang = wish.lang.clone()

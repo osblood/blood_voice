@@ -76,7 +76,9 @@ fn Model.parse(move bytes: Vec<u8>) -> Model fails { Bad } {
             gate: t.vec("decoder.conv2_gate.g", 1)?[0]
         })
     }
-    let conv = t.vec("decoder.conv.weight", emb_d * 4 * (if k2 > 1 { context + 1 - k2 } else { context }))?
+    if emb_d % 4 != 0 { fail Bad { why: "model file: the decoder's width is not a multiple of 4" } }
+    let taps = if k2 > 1 { context + 1 - k2 } else { context }
+    let conv = four_wide(t.vec("decoder.conv.weight", emb_d * 4 * taps)?, emb_d, taps)
     let join_enc = t.linear("joiner.encoder_proj", true, 0, enc_d)?
     let jd = join_enc.n()
     let lasts: Option<Linear> = if t.has("joiner.duration_linear.weight") { .Some(t.linear("joiner.duration_linear", true, 0, jd)?) } else { .None }
@@ -189,7 +191,7 @@ fn Head.load(t: Tensors, enc_d: u64, dec_d: u64) -> Option<Head> fails { Bad } {
 }
 
 /// From the last `n` frames (at most 50) and what the decoder makes of the last tokens.
-fn Head.chance(p: Head, enc: [f32], n: u64, dec: [f32]) -> f32 {
+fn Head.chance(p: Head, enc: [f32], n: u64, dec: [f32]) -> f32 needs { std.tasks.Tasks } {
     let h = p.e.apply(enc, n)
     gelu(mut h)
     let d = p.e.n()
@@ -210,7 +212,7 @@ fn Head.chance(p: Head, enc: [f32], n: u64, dec: [f32]) -> f32 {
 /// What the encoder makes of a sound: `t` frames of 40 ms. None when it is shorter than 0.16 s.
 struct Meaning { v: Vec<f32>, t: u64 }
 
-fn Model.listen(m: Model, bank: Bank, sound: [f32], lang: u64) -> Option<Meaning> {
+fn Model.listen(m: Model, bank: Bank, sound: [f32], lang: u64) -> Option<Meaning> needs { std.tasks.Tasks } {
     let t = frames_of(sound.len())
     if t < 16 { return .None }
     let l = m.lang_vec[lang * m.d0..(lang + 1) * m.d0]
@@ -221,7 +223,7 @@ fn Model.listen(m: Model, bank: Bank, sound: [f32], lang: u64) -> Option<Meaning
 }
 
 /// What the decoder makes of the last tokens. Before the first there are blanks.
-fn Model.recall(m: Model, tokens: Vec<Token>, skip: bool) -> Vec<f32> {
+fn Model.recall(m: Model, tokens: Vec<Token>, skip: bool) -> Vec<f32> needs { std.tasks.Tasks } {
     let d = m.emb_d
     let last: Vec<u64> = []
     let i = tokens.len()
@@ -249,22 +251,35 @@ fn Model.recall(m: Model, tokens: Vec<Token>, skip: bool) -> Vec<f32> {
     y
 }
 
+/// The weights of `four`, so that the four outputs of a group lie side by side.
+fn four_wide(w: [f32], d: u64, n: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(d * 4 * n, 0.0)
+    for o in 0..d { for q in 0..4 * n { out[(o / 4 * 4 * n + q) * 4 + o % 4] = w[o * 4 * n + q] } }
+    out
+}
+
 /// A convolution over tokens, in groups of four channels.
 fn Model.four(m: Model, rows: Vec<u64>) -> Vec<f32> {
     let d = m.emb_d
     let n = rows.len()
     let y = Vec.filled<f32>(d, 0.0)
-    for o in 0..d {
-        let g = o / 4 * 4
-        let sum: f32 = 0.0
-        for c in 0..4u64 { for k in 0..n { sum += m.conv[(o * 4 + c) * n + k] * m.emb[rows[k] * d + g + c] } }
-        y[o] = std.f32.max(sum, 0.0)
+    let w: [f32] = m.conv
+    let emb: [f32] = m.emb
+    for g in 0..d / 4 {
+        let sum = std.simd.f32x4.splat(0.0)
+        for c in 0..4u64 {
+            for k in 0..n {
+                let x = std.simd.f32x4.splat(emb[rows[k] * d + g * 4 + c])
+                sum = std.simd.f32x4.add(sum, std.simd.f32x4.mul(std.simd.f32x4.load_slice(w, (g * 4 * n + c * n + k) * 4), x))
+            }
+        }
+        std.simd.f32x4.store_slice(std.simd.f32x4.max(sum, std.simd.f32x4.splat(0.0)), mut y, g * 4)
     }
     y
 }
 
 /// What the joiner needs to know of the text so far.
-fn Model.after(m: Model, tokens: Vec<Token>, lang: u64) -> Vec<f32> {
+fn Model.after(m: Model, tokens: Vec<Token>, lang: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let y = m.recall(tokens, false)
     if m.lang_dec.len() > 0 { for c in 0..m.emb_d { y[c] += m.lang_dec[lang * m.emb_d + c] } }
     m.join_dec.apply(y, 1)
@@ -284,7 +299,7 @@ fn joint(enc: [f32], frame: u64, dec: [f32], mut out: Vec<f32>) {
 }
 
 /// The likeliest token at each step, up to 3 in a frame.
-fn Model.greedy(m: Model, e: Meaning, lang: u64) -> Vec<Token> {
+fn Model.greedy(m: Model, e: Meaning, lang: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
     let dec = m.after([], lang)
     let toks: Vec<Token> = []
@@ -321,7 +336,7 @@ fn same(a: Vec<Token>, b: Vec<Token>) -> bool {
 }
 
 /// Keeps the `width` likeliest texts at each frame. Two ways to the same text count together.
-fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
+fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
     let out = m.join_out[lang].l.n()
     let guesses: Vec<Guess> = []
@@ -381,7 +396,7 @@ fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>)
 const MANY: u64 = 5
 
 /// `greedy` for a model that says how many frames each token lasts.
-fn Model.greedy_long(m: Model, lasts: Linear, e: Meaning, lang: u64) -> Vec<Token> {
+fn Model.greedy_long(m: Model, lasts: Linear, e: Meaning, lang: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
     let dec = m.after([], lang)
     let toks: Vec<Token> = []
@@ -438,7 +453,7 @@ fn keep_best(mut top: Vec<Next>, n: Next, width: u64) {
 }
 
 /// `beam` for a model that says how many frames each token lasts: guesses wait at the frame where they go on.
-fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
+fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
     let out = m.join_out[lang].l.n()
     let long_n = lasts.n()
@@ -507,13 +522,13 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, n
 }
 
 /// The names count only for a `width` of more than 1.
-fn Model.search(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> {
+fn Model.search(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> needs { std.tasks.Tasks } {
     if m.lasts is .Some(l) { return if width > 1 { m.beam_long(l, e, lang, width, names) } else { m.greedy_long(l, e, lang) } }
     if width > 1 { m.beam(e, lang, width, names) } else { m.greedy(e, lang) }
 }
 
 /// How likely it is that the speaker has finished. None when the model cannot say.
-fn Model.finished(m: Model, e: Meaning, lang: u64) -> Option<f32> {
+fn Model.finished(m: Model, e: Meaning, lang: u64) -> Option<f32> needs { std.tasks.Tasks } {
     let .Some(head) = m.head else { return .None }
     let n = std.num.min(e.t, HEAD_FRAMES)
     let d = m.enc_d

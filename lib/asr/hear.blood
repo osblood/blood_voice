@@ -72,7 +72,7 @@ const HOLE: u64 = 75
 pub fn Transcription.as_tinyasr(mut t: Transcription) { t.mends = false }
 
 /// The words between two frames, each token with the frame in the recording.
-fn Transcription.decode(t: Transcription, m: Models, a: u64, b: u64, width: u64) -> Vec<Token> {
+fn Transcription.decode(t: Transcription, m: Models, a: u64, b: u64, width: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     let p = t.piece(a, b)
     let .Some(e) = m.model.listen(m.bank, p.sound, t.lang) else { return [] }
     t.placed(m.model.search(e, t.lang, width, t.names), p.at)
@@ -104,7 +104,7 @@ fn Transcription.hole(t: Transcription, tokens: Vec<Token>, a: u64, b: u64) -> (
 
 /// The careful search sometimes stops in the middle, as a text without more words is likely too. Then the fast one is
 /// tried, and what is still missing is heard again from where it begins.
-fn Transcription.mended(t: Transcription, m: Models, move tokens: Vec<Token>, a: u64, b: u64) -> Vec<Token> {
+fn Transcription.mended(t: Transcription, m: Models, move tokens: Vec<Token>, a: u64, b: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     if !t.mends || t.hole(tokens, a, b).0 <= HOLE { return tokens }
     let best = move tokens
     if t.beam > 1 {
@@ -158,7 +158,7 @@ fn bare(w: str) -> str {
 
 /// What was said after the words of `next`, as far as it can be heard now. It may still change.
 /// Only words on which this look and the one before agree: of half a word a model makes anything, and often English.
-pub fn Transcription.preview(mut t: Transcription, m: Models) -> str {
+pub fn Transcription.preview(mut t: Transcription, m: Models) -> str needs { std.tasks.Tasks } {
     let start = t.from
     if t.speech_from(m, start) is .None { return "" }
     let n = t.frames()
@@ -188,7 +188,7 @@ fn Transcription.frames(t: Transcription) -> u64 { t.base + t.sound.len() / FR }
 fn Transcription.speech_at(t: Transcription, f: u64) -> bool { f >= t.base && f - t.base < t.flags.len() && t.flags[f - t.base] }
 
 /// Listens for speech up to frame `to`. It starts above one level and stops below a lower one.
-fn Transcription.listen_to(mut t: Transcription, m: Models, to: u64) {
+fn Transcription.listen_to(mut t: Transcription, m: Models, to: u64) needs { std.tasks.Tasks } {
     let end = std.num.min(to, t.frames())
     let f = t.base + t.flags.len()
     while f < end {
@@ -205,7 +205,7 @@ fn Transcription.listen_to(mut t: Transcription, m: Models, to: u64) {
     }
 }
 
-fn Transcription.speech_from(mut t: Transcription, m: Models, start: u64) -> Option<u64> {
+fn Transcription.speech_from(mut t: Transcription, m: Models, start: u64) -> Option<u64> needs { std.tasks.Tasks } {
     let n = t.frames()
     let i = start
     while i < n {
@@ -266,13 +266,13 @@ fn Transcription.samples(t: Transcription, a: u64, b: u64) -> [f32] {
 }
 
 /// Has the speaker finished, at the end of this sound?
-fn Models.finished(m: Models, sound: [f32], lang: u64) -> bool {
+fn Models.finished(m: Models, sound: [f32], lang: u64) -> bool needs { std.tasks.Tasks } {
     let .Some(e) = m.model.listen(m.bank, sound, lang) else { return false }
     (m.model.finished(e, lang) ?? 0.0) > 0.5
 }
 
 /// The next words, or None: then it needs more sound, or, after `finish`, there are no more.
-pub fn Transcription.next(mut t: Transcription, m: Models) -> Option<Vec<Word>> {
+pub fn Transcription.next(mut t: Transcription, m: Models) -> Option<Vec<Word>> needs { std.tasks.Tasks } {
     let has_head = m.model.head is .Some(_)
     let lang = m.model.langs[t.lang].clone()
     while true {

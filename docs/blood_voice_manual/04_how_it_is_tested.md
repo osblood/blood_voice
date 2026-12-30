@@ -64,5 +64,5 @@ How close they are inside, for one Dutch recording:
 |---|---|
 | models with an LSTM, and languages without spaces | none of our languages has them. Such a file is refused with a message |
 | the session with a streaming encoder | the window hears the open sentence again instead, with the full model |
-| 8-bit arithmetic, threads | only faster |
+| 8-bit arithmetic | only faster. Work on several cores is there, and gives the same result for any number of them |
 | finding names in a loose text, such as a chat title | here one gives the names |

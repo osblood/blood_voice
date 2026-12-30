@@ -54,7 +54,7 @@ fn Feed.load(t: Tensors, name: str, d: u64) -> Feed fails { Bad } {
     Feed { inp: move inp, out: move out }
 }
 
-fn Feed.add_to(f: Feed, mut x: [f32], t: u64) {
+fn Feed.add_to(f: Feed, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
     let h = f.inp.apply(x, t)
     swoosh_l(mut h)
     add(mut x, f.out.apply(h, t))
@@ -63,48 +63,61 @@ fn Feed.add_to(f: Feed, mut x: [f32], t: u64) {
 /// Which frames look at which: heads x t x t.
 struct Attention { inp: Linear, pos: Linear, heads: u64, qd: u64, pd: u64 }
 
-fn Attention.weights(a: Attention, x: [f32], t: u64, places: [f32]) -> Vec<f32> {
+fn Attention.weights(a: Attention, x: [f32], t: u64, places: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let y = a.inp.apply(x, t)
     let w = a.inp.n()
     let qdim = a.heads * a.qd
     let np = 2 * t - 1
     let p = a.pos.apply(places, np)
-    let out: Vec<f32> = []
+    // Each head by itself, on a core of its own.
+    let parts = std.tasks.par_map(upto(a.heads)) { h => a.head(h, y, w, p, t, qdim) }
+    let out: Vec<f32> = Vec.with_capacity(a.heads * t * t)
+    for x in parts { out.append_copy(x) }
+    out
+}
+
+fn Attention.head(a: Attention, h: u64, y: [f32], w: u64, p: [f32], t: u64, qdim: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let np = 2 * t - 1
     let q = Vec.filled<f32>(t * a.qd, 0.0)
     let runs = Vec.filled<f32>(a.pd * np, 0.0)
-    for h in 0..a.heads {
-        for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + h * a.qd + c] } }
-        let score = product(q, t, Packed.rows(y, t, a.qd, w, qdim + h * a.qd), [])
-        // Frame i sees frame j at place t - 1 - i + j.
-        for n in 0..np { for c in 0..a.pd { runs[c * np + n] = p[(n * a.heads + h) * a.pd + c] } }
-        for i in 0..t {
-            for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * qdim + h * a.pd + c], runs, c * np + t - 1 - i, t) }
-            softmax(mut score.slice_mut(i * t, (i + 1) * t))
-        }
-        out.append_copy(score)
+    for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + h * a.qd + c] } }
+    let score = product(q, t, Packed.rows(y, t, a.qd, w, qdim + h * a.qd), [])
+    // Frame i sees frame j at place t - 1 - i + j.
+    for n in 0..np { for c in 0..a.pd { runs[c * np + n] = p[(n * a.heads + h) * a.pd + c] } }
+    for i in 0..t {
+        for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * qdim + h * a.pd + c], runs, c * np + t - 1 - i, t) }
+        softmax(mut score.slice_mut(i * t, (i + 1) * t))
     }
+    score
+}
+
+/// 0, 1, .. n - 1.
+fn upto(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(i) }
     out
 }
 
 /// For each head its weights (t x t, one after another) times its d columns of `v`.
-fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> {
+fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let w = heads * d
     if heads == 1 { return product(weights[0..t * t], t, Packed.cols(v, t, d, d, 0), []) }
     let out = Vec.filled<f32>(t * w, 0.0)
+    let parts = std.tasks.par_map(upto(heads)) { h => product(weights[h * t * t..(h + 1) * t * t], t, Packed.cols(v, t, d, w, h * d), []) }
     for h in 0..heads {
-        let o = product(weights[h * t * t..(h + 1) * t * t], t, Packed.cols(v, t, d, w, h * d), [])
+        let o: [f32] = parts[h]
         for i in 0..t { for c in 0..d { out[i * w + h * d + c] = o[i * d + c] } }
     }
     out
 }
 
-fn Feed.look(f: Feed, mut x: [f32], t: u64, weights: [f32], heads: u64) {
+fn Feed.look(f: Feed, mut x: [f32], t: u64, weights: [f32], heads: u64) needs { std.tasks.Tasks } {
     let v = f.inp.apply(x, t)
     add(mut x, f.out.apply(mix(weights, heads, t, v, f.inp.n() / heads), t))
 }
 
 /// The same with a gate before and after, and only the first head.
-fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) {
+fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) needs { std.tasks.Tasks } {
     let z = f.inp.apply(x, t)
     let d = f.inp.n() / 3
     let v = Vec.filled<f32>(t * d, 0.0)
@@ -142,10 +155,8 @@ fn Conv.load(t: Tensors, name: str, d: u64, k: u64) -> Conv fails { Bad } {
     }
 }
 
-fn Conv.add_to(v: Conv, mut x: [f32], t: u64) {
+fn Conv.add_to(v: Conv, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
     let d = v.d
-    let k = v.k
-    let before = k / 2
     let z = v.inp.apply(x, t)
     let g = Vec.filled<f32>(t * d, 0.0)
     for i in 0..t {
@@ -153,24 +164,34 @@ fn Conv.add_to(v: Conv, mut x: [f32], t: u64) {
         for c in 0..d { g[i * d + c] = r[c] * sigmoid(r[d + c]) }
     }
     let y = Vec.filled<f32>(t * d, 0.0)
+    let rows = share(t, t * d * v.k * 2)
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, t * d), rows * d) { i, mut part => v.rows(g, t, i * rows, mut part) }
+    swoosh_r(mut y)
+    add(mut x, v.out.apply(y, t))
+}
+
+/// The two parts together, for the frames from `from` on, as many as fit in `y`.
+fn Conv.rows(v: Conv, g: [f32], t: u64, from: u64, mut y: [f32]) {
+    let d = v.d
+    let k = v.k
+    let before = k / 2
     let b = Vec.filled<f32>(d, 0.0)
-    for i in 0..t {
-        for c in 0..d { y[i * d + c] = v.past_b[c] }
-        for u in 0..before + 1 { if i + u >= before { add_times(mut y, i * d, v.past, u * d, g, (i + u - before) * d, d) } }
+    for r in 0..y.len() / d {
+        let i = from + r
+        for c in 0..d { y[r * d + c] = v.past_b[c] }
+        for u in 0..before + 1 { if i + u >= before { add_times(mut y, r * d, v.past, u * d, g, (i + u - before) * d, d) } }
         for c in 0..d { b[c] = v.both_b[c] }
         let first = if i < before { before - i } else { 0 }
         for u in first..std.num.min(k, t + before - i) { add_times(mut b, 0, v.both, u * d, g, (i + u - before) * d, d) }
         // Near the first and the last frame the part that sees both sides counts more or less.
         let left: Option<u64> = if i < k { .Some(i) } else { .None }
         let right: Option<u64> = if t < k { .Some(k - t + i) } else if i >= t - k { .Some(i - (t - k)) } else { .None }
-        if left is .Some(j) { edge_by(v.edge, j * d, right, k, b, mut y, i * d) } else if right is .Some(j) {
-            for c in 0..d { y[i * d + c] += b[c] * (1.0 + v.edge[(k + j) * d + c]) }
+        if left is .Some(j) { edge_by(v.edge, j * d, right, k, b, mut y, r * d) } else if right is .Some(j) {
+            for c in 0..d { y[r * d + c] += b[c] * (1.0 + v.edge[(k + j) * d + c]) }
         } else {
-            for c in 0..d { y[i * d + c] += b[c] }
+            for c in 0..d { y[r * d + c] += b[c] }
         }
     }
-    swoosh_r(mut y)
-    add(mut x, v.out.apply(y, t))
 }
 
 fn edge_by(edge: [f32], l: u64, right: Option<u64>, k: u64, b: [f32], mut y: [f32], at: u64) {
@@ -197,7 +218,7 @@ struct Layer {
     pass_mid: Vec<f32>
 }
 
-fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, places: [f32]) {
+fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, places: [f32]) needs { std.tasks.Tasks } {
     let orig = x.clone()
     let w = l.attention.weights(x, t, places)
     let heads = l.attention.heads
@@ -225,7 +246,7 @@ fn fewer(x: [f32], t: u64, d: u64, w: [f32]) -> Vec<f32> {
     out
 }
 
-fn Stack.forward(s: Stack, move x: Vec<f32>, t: u64, pos_dim: u64) -> Vec<f32> {
+fn Stack.forward(s: Stack, move x: Vec<f32>, t: u64, pos_dim: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let few = (t + s.ds - 1) / s.ds
     let y = if s.ds == 1 { x.clone() } else { fewer(x, t, s.d, s.down) }
     let places: Vec<f32> = []
@@ -245,7 +266,7 @@ const WIDE: u64 = 19
 const CH: u64 = 128
 
 /// A 3 x 3 convolution of t x f x cin, with `pf` bands of zeros at both sides, then swoosh, or swash in a Zapformer.
-fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bool) -> Vec<f32> {
+fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bool) -> Vec<f32> needs { std.tasks.Tasks } {
     let cin = l.w.k / 9
     let rows = (t - 3) / st + 1
     let cols = (f + 2 * pf - 3) / sf + 1
@@ -271,7 +292,7 @@ fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bo
 /// The frames after the front, for `t` frames of the filterbank.
 fn front_frames(t: u64) -> u64 { (t - 7) / 2 }
 
-fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> {
+fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let zap = e.norm is .None
     let a = conv3(x, t, BINS, e.c0, 1, 1, 1, zap)
     let b = conv3(a, t - 2, BINS, e.c1, 2, 2, 0, zap)
@@ -280,9 +301,24 @@ fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> {
     let n = front_frames(t)
     let row = WIDE * CH
     let y = Vec.filled<f32>(n * row, 0.0)
-    for i in 0..n {
+    let rows = share(n, n * row * 49)
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n * row), rows * row) { i, mut part => e.rows(r, n, i * rows, mut part) }
+    let h = e.pw1.apply(y, n * WIDE)
+    if zap { swash(mut h) } else { swoosh_l(mut h) }
+    let z = e.pw2.apply(h, n * WIDE)
+    add(mut z, r)
+    let o = e.out.apply(z, n)
+    if e.norm is .Some(norm) { norm.apply(mut o) } else { for i in 0..o.len() { o[i] = o[i] * 0.15 } }
+    o
+}
+
+/// The deep convolution, 7 x 7, for the frames from `from` on, as many as fit in `y`.
+fn Front.rows(e: Front, r: [f32], n: u64, from: u64, mut y: [f32]) {
+    let row = WIDE * CH
+    for at in 0..y.len() / row {
+        let i = from + at
         for f in 0..WIDE {
-            let to = i * row + f * CH
+            let to = at * row + f * CH
             for c in 0..CH { y[to + c] = e.deep_b[c] }
             for dt in 0..7u64 {
                 if i + dt < 3 || i + dt - 3 >= n { continue }
@@ -293,13 +329,6 @@ fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> {
             }
         }
     }
-    let h = e.pw1.apply(y, n * WIDE)
-    if zap { swash(mut h) } else { swoosh_l(mut h) }
-    let z = e.pw2.apply(h, n * WIDE)
-    add(mut z, r)
-    let o = e.out.apply(z, n)
-    if e.norm is .Some(norm) { norm.apply(mut o) } else { for i in 0..o.len() { o[i] = o[i] * 0.15 } }
-    o
 }
 
 /// `names`: of its three convolutions. `a`, `b`: the channels after the first and the second.
@@ -379,7 +408,7 @@ fn Encoder.load(t: Tensors) -> Encoder fails { Bad } {
 }
 
 /// The frames of meaning for `t` frames (at least 16) of the filterbank, in the language that `lang` stands for.
-fn Encoder.apply(e: Encoder, x: [f32], t: u64, lang: [f32]) -> Vec<f32> {
+fn Encoder.apply(e: Encoder, x: [f32], t: u64, lang: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = front_frames(t)
     let cur = e.front.apply(x, t)
     let cd = lang.len()

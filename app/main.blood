@@ -8,7 +8,7 @@ const SCENES: [str; 5] = ["empty", "asking", "listening", "written", "problem"]
 struct Asked { path: str, wish: Wish, beam: u64 = asr.BEAM, paragraphs: bool = false, as_tinyasr: bool = false }
 
 /// The words of a file, a line for each, with their times. Or its text, in paragraphs.
-fn print_words(a: Asked) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+fn print_words(a: Asked) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
     let dir = models_dir()
     let sound = load_sound(a.path)?
     let lang = a.wish.lang.clone()
@@ -59,7 +59,7 @@ fn spaced(ws: Vec<str>) -> str {
 }
 
 /// A text file in paragraphs. An empty line comes before a paragraph, and none before what is only a new line.
-fn print_text(path: str, lang: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+fn print_text(path: str, lang: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
     let text = std.text.from_utf8_slice(std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }) catch { _ => fail asr.Bad { why: "$path is not text" } }
     let words = std.text.split_whitespace(text)
     let from: u64 = 0
@@ -71,7 +71,7 @@ fn print_text(path: str, lang: str) needs { std.sys.Fs, std.sys.Env, std.sys.Std
 }
 
 /// The language of each file, and how sure that is.
-fn print_langs(langs: Vec<str>, paths: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+fn print_langs(langs: Vec<str>, paths: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
     let l = load_detector(models_dir())?
     for p in paths {
         let sound = load_sound(p)?
@@ -83,7 +83,7 @@ fn print_langs(langs: Vec<str>, paths: Vec<str>) needs { std.sys.Fs, std.sys.Env
 }
 
 /// A file as if someone speaks it now: what the window shows, each 0.3 s. `>` before what is finished.
-fn print_live(path: str, lang: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+fn print_live(path: str, lang: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
     let m = load_models(models_dir(), lang)?
     let sound = load_sound(path)?
     let t = asr.Transcription.new(m, lang)?

@@ -18,7 +18,7 @@ hvoice
 
 # Write a recording
 
-Fill in the path of a WAV file, and press **Write it**. A minute of sound takes about 3 seconds.
+Fill in the path of a WAV file, and press **Write it**. A minute of sound takes 1 to 2 seconds on a fast Mac.
 
 # Names to expect
 

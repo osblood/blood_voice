@@ -151,7 +151,7 @@ fn Onnx.want(o: Onnx, name: str, n: u64) -> Vec<f32> fails { Bad } {
 }
 
 /// The probability of speech in the next 512 samples.
-fn Vad.chunk(v: Vad, mut s: Heard, x: [f32]) -> f32 {
+fn Vad.chunk(v: Vad, mut s: Heard, x: [f32]) -> f32 needs { std.tasks.Tasks } {
     // 64 samples of before, these, and 64 more as a mirror.
     let n = BEFORE + CHUNK
     let a = Vec.filled<f32>(n + 64, 0.0)

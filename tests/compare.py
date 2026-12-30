@@ -37,8 +37,8 @@ def model(lang): return plain("nl-sv-no-da-is-af.tzf.gz", "north.tzf") if lang i
 def code(lang): return {"no": "no-Bokmål"}.get(lang, lang)
 
 
-def run(args, floats=True):
-    env = dict(os.environ)
+def run(args, floats=True, cores=1):
+    env = dict(os.environ, REFEREE_THREADS=str(cores))
     if floats: env["TINYASR_FLOAT"] = "1"
     r = subprocess.run(args, capture_output=True, text=True, env=env)
     if r.returncode: sys.exit(f"{' '.join(args)}\n{r.stderr[-600:]}")
@@ -58,7 +58,7 @@ def ours(path, lang, beam=4, names="", mend=False):
     return run([OURS, "--file", path, "--lang", code(lang), "--beam", str(beam)] + (["--names", names] if names else []) + ([] if mend else ["--as-tinyasr"]))
 
 
-def theirs(path, lang, beam=4, names="", floats=True): return run([THEIRS, "words", model(lang), VAD, path, code(lang), str(beam), names], floats)
+def theirs(path, lang, beam=4, names="", floats=True, cores=1): return run([THEIRS, "words", model(lang), VAD, path, code(lang), str(beam), names], floats, cores)
 
 
 def bare(s): return re.sub(r"[^\w\s]", "", unicodedata.normalize("NFC", s.lower()).replace("-", " ")).split()
@@ -223,10 +223,11 @@ def part_speed(_):
     rows = []
     for lang in ("nl", "en"):
         path = join(lang)
-        a, b = best(lambda: ours(path, lang, mend=True)), best(lambda: theirs(path, lang, floats=False))
-        rows.append([f"{NAMES[lang]}, {a[1] / 60000:.1f} minutes", f"{a[2] / 1000:.1f} s ({a[1] / a[2]:.0f} times as fast as speech)", f"{b[2] / 1000:.1f} s ({b[1] / b[2]:.0f} times)"])
-        rows.append([f"Loading the model for {NAMES[lang]}", f"{a[0] / 1000:.2f} s", f"{b[0] / 1000:.2f} s"])
-    return table(["One thread", "blood_voice", "tinyasr as shipped"], rows)
+        a = best(lambda: ours(path, lang, mend=True))
+        b, c = (best(lambda: theirs(path, lang, floats=False, cores=n)) for n in (1, 6))
+        rows.append([f"{NAMES[lang]}, {a[1] / 60000:.1f} minutes"] + [f"{x[2] / 1000:.1f} s ({x[1] / x[2]:.0f} times as fast as speech)" for x in (a, b, c)])
+        rows.append([f"Loading the model for {NAMES[lang]}"] + [f"{x[0] / 1000:.2f} s" for x in (a, b, c)])
+    return table(["", "blood_voice, all cores", "tinyasr as shipped, 1 core", "tinyasr, 6 cores"], rows)
 
 
 PARTS = [("words", "The words"), ("greedy", "The words, with the fast search (`--beam 1`)"), ("long", "One long recording"),

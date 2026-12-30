@@ -21,7 +21,8 @@ fn main() {
         // words MODEL VAD SOUND LANG BEAM NAMES
         "words" => {
             let t0 = Instant::now();
-            let m = tinyasr::Models::load(tinyasr::Files { asr: &read(&a[2]), vad: &read(&a[3]) }).unwrap();
+            let mut m = tinyasr::Models::load(tinyasr::Files { asr: &read(&a[2]), vad: &read(&a[3]) }).unwrap();
+            if let Ok(n) = std::env::var("REFEREE_THREADS") { m.set_threads(n.parse().unwrap()); }
             let load = t0.elapsed().as_millis();
             let x = wav(&a[4]);
             let t1 = Instant::now();

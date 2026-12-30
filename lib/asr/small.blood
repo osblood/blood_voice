@@ -28,7 +28,7 @@ fn Even.apply(n: Even, mut x: [f32]) {
 }
 
 /// What each of `t` moments takes from the others. `qkv` has 3 d values a moment: what it asks, what it offers, and what it says.
-fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32) -> Vec<f32> {
+fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32) -> Vec<f32> needs { std.tasks.Tasks } {
     let dh = d / heads
     let out = Vec.filled<f32>(t * d, 0.0)
     for h in 0..heads {

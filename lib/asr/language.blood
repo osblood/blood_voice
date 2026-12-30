@@ -145,7 +145,7 @@ pub fn Detector.parse(move model: Vec<u8>, move vad: Vec<u8>) -> Detector fails 
 }
 
 /// Only the speech in the sound, with 0.2 s around each stretch.
-pub fn Detector.speech(l: Detector, x: [f32]) -> Vec<f32> {
+pub fn Detector.speech(l: Detector, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let heard = Heard.new()
     let found: Vec<(u64, u64)> = []
     let start: Option<u64> = .None
@@ -186,7 +186,7 @@ pub fn Detector.speech(l: Detector, x: [f32]) -> Vec<f32> {
 }
 
 /// Whisper's view of the sound: `bands` numbers every 10 ms.
-fn Detector.look(l: Detector, x: [f32]) -> Vec<f32> {
+fn Detector.look(l: Detector, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let frames = x.len() / SHIFT
     let last = x.len().to_i64() - 1
     let cut = Vec.with_capacity<f32>(frames * WINDOW)
@@ -230,7 +230,7 @@ fn beside(x: [f32], ch: u64, out: u64, stride: u64) -> Vec<f32> {
 }
 
 /// How likely each language is, from the speech alone.
-fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> {
+fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = std.num.min(speech.len(), LID_MOST)
     let x = speech[0..n].to_vec()
     while x.len() == 0 || x.len() % (2 * SHIFT) != 0 { x.push(0.0) }
@@ -282,7 +282,7 @@ fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> {
 
 /// Which of `langs` is spoken. A language that is not among them counts for the likeliest one close to it.
 /// None when there is no speech.
-pub fn Detector.detect(l: Detector, sound: [f32], langs: Vec<str>) -> Option<Guessed> {
+pub fn Detector.detect(l: Detector, sound: [f32], langs: Vec<str>) -> Option<Guessed> needs { std.tasks.Tasks } {
     let speech = l.speech(sound)
     if speech.len() == 0 { return .None }
     let p = l.chances(speech)

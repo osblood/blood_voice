@@ -9,7 +9,7 @@ fn joined(mut out: str, ws: Vec<asr.Word>) {
     out.push(text_of(ws))
 }
 
-fn whole(lang: str) -> str needs { std.sys.Fs, std.sys.Env } fails { asr.Bad } {
+fn whole(lang: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { asr.Bad } {
     let m = load_models(models_dir(), lang)?
     let t = asr.Transcription.new(m, lang)?
     t.push(load_sound("${models_dir()}/test_$lang.wav")?)
@@ -20,15 +20,15 @@ fn whole(lang: str) -> str needs { std.sys.Fs, std.sys.Env } fails { asr.Bad } {
 }
 
 test "it writes English" {
-    provide { std.sys.Host } { assert whole("en")? == EN }
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert whole("en")? == EN }
 }
 
 test "it writes Dutch, from another sample rate" {
-    provide { std.sys.Host } { assert whole("nl")? == NL }
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert whole("nl")? == NL }
 }
 
 /// As from a microphone: 0.1 s at a time, with silence after it, and a look at what is being said each second.
-fn spoken(lang: str) -> (str, u64, bool) needs { std.sys.Fs, std.sys.Env } fails { asr.Bad } {
+fn spoken(lang: str) -> (str, u64, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { asr.Bad } {
     let m = load_models(models_dir(), lang)?
     let t = asr.Transcription.new(m, lang)?
     t.live(m)
@@ -48,7 +48,7 @@ fn spoken(lang: str) -> (str, u64, bool) needs { std.sys.Fs, std.sys.Env } fails
 }
 
 test "live, the words come while one speaks" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         for (lang, last) in [("en", "hear me?"), ("nl", "zon weer.")] {
             let (text, looks, empty) = spoken(lang)?
             assert text.ends_with(last)
@@ -59,7 +59,7 @@ test "live, the words come while one speaks" {
 }
 
 test "live, a first sound in Dutch is not shown as English" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let m = load_models(models_dir(), "nl")?
         let t = asr.Transcription.new(m, "nl")?
         t.live(m)
@@ -136,7 +136,7 @@ test "the language stays the chosen one, unless one asks to find it out" {
 }
 
 test "it finds out the language, and keeps the chosen one when it is not sure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let l = load_detector(models_dir())?
         for lang in ["en", "nl"] {
             let sound = load_sound("${models_dir()}/test_$lang.wav")?
@@ -149,7 +149,7 @@ test "it finds out the language, and keeps the chosen one when it is not sure" {
 }
 
 test "a cut-off model is refused at every length" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let par = std.compress.gzip.decompress(read_model(models_dir(), "tinypar.tpar.gz")?, 1u64 << 30)?
         for part in 1..12u64 {
             let refused = false
@@ -162,7 +162,7 @@ test "a cut-off model is refused at every length" {
 const STORY: str = "Ik ben opgegroeid in een klein dorp vlak bij de zee. Mijn vader was visser en ging elke ochtend de deur uit voordat de zon opkwam. Door de week zagen we hem bijna niet. Op zondag nam hij ons mee op de boot, en dat zijn de mooiste herinneringen die ik heb. Dan wil ik nu iets zeggen over de begroting. We hebben ongeveer zestig procent uitgegeven van wat we voor dit jaar hadden gepland. Het meeste ging naar het nieuwe kantoor."
 
 test "a new subject is a new paragraph, and a short text is one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = load_paragraphs(models_dir())?
         let ws = std.text.split_whitespace(STORY)
         let found = p.breaks(ws, "nl")

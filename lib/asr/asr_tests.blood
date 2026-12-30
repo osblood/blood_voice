@@ -11,23 +11,25 @@ test "exp and ln are close to the real ones" {
 }
 
 test "the packed product is the plain one, for all shapes" {
-    for (m, n, k) in [(1u64, 1u64, 1u64), (4, 16, 3), (5, 17, 7), (67, 33, 5)] {
-        let a: Vec<f32> = []
-        for i in 0..m * k { a.push((i * 7 % 11).to_f32() - 5.0) }
-        let w: Vec<f32> = []
-        for i in 0..n * k { w.push((i * 5 % 13).to_f32() - 6.0) }
-        let b: Vec<f32> = []
-        for i in 0..n { b.push(i.to_f32()) }
-        let y = Linear.new(w, n, k, b.clone()).apply(a, m)
-        let wrong: u64 = 0
-        for i in 0..m {
-            for j in 0..n {
-                let s = b[j]
-                for p in 0..k { s += a[i * k + p] * w[j * k + p] }
-                if !near(s, y[i * n + j], 1.0e-3) { wrong += 1 }
+    provide { std.tasks.PoolTasks } {
+        for (m, n, k) in [(1u64, 1u64, 1u64), (4, 16, 3), (5, 17, 7), (67, 33, 5), (6, 1000, 130), (300, 70, 40)] {
+            let a: Vec<f32> = []
+            for i in 0..m * k { a.push((i * 7 % 11).to_f32() - 5.0) }
+            let w: Vec<f32> = []
+            for i in 0..n * k { w.push((i * 5 % 13).to_f32() - 6.0) }
+            let b: Vec<f32> = []
+            for i in 0..n { b.push(i.to_f32()) }
+            let y = Linear.new(w, n, k, b.clone()).apply(a, m)
+            let wrong: u64 = 0
+            for i in 0..m {
+                for j in 0..n {
+                    let s = b[j]
+                    for p in 0..k { s += a[i * k + p] * w[j * k + p] }
+                    if !near(s, y[i * n + j], 1.0e-3) { wrong += 1 }
+                }
             }
+            assert wrong == 0
         }
-        assert wrong == 0
     }
 }
 
