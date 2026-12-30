@@ -1,4 +1,5 @@
-/// The microphone of a Mac. `Mic.start`, then `take` what was said since the last time, at least each second, then `stop`.
+/// The microphone. `Mic.start`, then `take` what was said since the last time, at least each second, then `stop`.
+/// Uses AudioToolbox on macOS and ALSA (`libasound.so.2` via `dlopen`) on Linux.
 namespace mic
 
 /// Samples in a second: one channel.
@@ -19,16 +20,31 @@ pub struct Format { rate: f64, id: u32, flags: u32, packet: u32, frames: u32, fr
 @repr(C) @derive(Copy)
 pub struct Header { capacity: u32 = 0, gap: u32 = 0, data: u64 = 0, bytes: u32 = 0, rest: u32 = 0 }
 
-/// AudioToolbox, of which each function can be called from any thread. Its pointers are numbers here.
+/// Native audio capture backend. Its pointers are opaque `u64` handles here.
 pub shareable extern service Queue {
+    @target(os: "macos")
     fn new_input(format: Format, full: fn(u64, u64, u64, u64, u32, u64) -> (), user: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewInput"
+    @target(os: "macos")
     fn allocate(queue: u64, bytes: u32, mut buffer: u64) -> i32 = "AudioQueueAllocateBuffer"
+    @target(os: "macos")
     fn enqueue(queue: u64, buffer: u64, packets: u32, descriptions: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    @target(os: "macos")
     fn begin(queue: u64, when: u64) -> i32 = "AudioQueueStart"
+    @target(os: "macos")
     fn end(queue: u64, now: u8) -> i32 = "AudioQueueStop"
+    @target(os: "macos")
     fn dispose(queue: u64, now: u8) -> i32 = "AudioQueueDispose"
+    @target(os: "macos")
     fn header(mut to: Header, buffer: u64, bytes: u64) -> u64 = "memcpy"
+    @target(os: "macos")
     fn copy(@ptr mut to: [i16], data: u64, bytes: u64) -> u64 = "memcpy"
+
+    @target(os: "linux")
+    fn linux_start(rate: u32, mut handle: u64) -> i32 = "blood_mic_linux_start"
+    @target(os: "linux")
+    fn linux_take(handle: u64, @ptr mut to: [i16], max_frames: u32) -> i32 = "blood_mic_linux_take"
+    @target(os: "linux")
+    fn linux_stop(handle: u64) = "blood_mic_linux_stop"
 }
 
 /// The buffers that are full and not taken yet, the oldest first.
@@ -43,45 +59,69 @@ fn full(user: u64, _queue: u64, buffer: u64, _when: u64, _packets: u32, _descrip
 pub struct Mic { queue: u64, full: u64 }
 
 pub fn Mic.start() -> Mic needs { Queue } fails { Silent } {
-    let .Ok(box) = std.hot.try_box_new_shared(Full {}) else { fail Silent { code: -1 } }
-    // Linear PCM ("lpcm"), 16 bits, signed, packed. The system turns what the microphone gives into this.
-    let f = Format { rate: RATE.to_f64(), id: 0x6c70636d, flags: 12, packet: 2, frames: 1, frame: 2, channels: 1, bits: 16, zero: 0 }
-    let queue: u64 = 0
-    let code = Queue.new_input(f, full, box, 0, 0, 0, mut queue)
-    for _ in 0..PARTS {
-        let buffer: u64 = 0
-        if code == 0 { code = Queue.allocate(queue, PART * 2, mut buffer) }
-        if code == 0 { code = Queue.enqueue(queue, buffer, 0, 0) }
+    if std.os.target() is .MacOs {
+        let .Ok(box) = std.hot.try_box_new_shared(Full {}) else { fail Silent { code: -1 } }
+        // Linear PCM ("lpcm"), 16 bits, signed, packed. The system turns what the microphone gives into this.
+        let f = Format { rate: RATE.to_f64(), id: 0x6c70636d, flags: 12, packet: 2, frames: 1, frame: 2, channels: 1, bits: 16, zero: 0 }
+        let queue: u64 = 0
+        let code = Queue.new_input(f, full, box, 0, 0, 0, mut queue)
+        for _ in 0..PARTS {
+            let buffer: u64 = 0
+            if code == 0 { code = Queue.allocate(queue, PART * 2, mut buffer) }
+            if code == 0 { code = Queue.enqueue(queue, buffer, 0, 0) }
+        }
+        if code == 0 { code = Queue.begin(queue, 0) }
+        let m = Mic { queue, full: box }
+        if code != 0 {
+            m.stop()
+            fail Silent { code }
+        }
+        m
+    } else if std.os.target() is .Linux {
+        let handle: u64 = 0
+        let code = Queue.linux_start(RATE, mut handle)
+        if code != 0 || handle == 0 { fail Silent { code: if code != 0 { code } else { -1 } } }
+        Mic { queue: handle, full: 0 }
+    } else {
+        fail Silent { code: -38 }
     }
-    if code == 0 { code = Queue.begin(queue, 0) }
-    let m = Mic { queue, full: box }
-    if code != 0 {
-        m.stop()
-        fail Silent { code }
-    }
-    m
 }
 
 /// What was said since the last time.
 pub fn Mic.take(m: Mic) -> Vec<f32> needs { Queue } {
     let out: Vec<f32> = []
     let some = Vec.filled<i16>(PART.to_u64(), 0)
-    let buffers = std.hot.try_with_box_mut<Full, Vec<u64>>(m.full, { mut s => std.mem.take(mut s.buffers) }) ?? []
-    for b in buffers {
-        let h = Header {}
-        let _ = Queue.header(mut h, b, 24)
-        let n = std.num.min(h.bytes / 2, PART).to_u64()
-        if n > 0 { let _ = Queue.copy(mut some, h.data, n * 2) }
-        for i in 0..n { out.push(some[i].to_f32() / 32768.0) }
-        let _ = Queue.enqueue(m.queue, b, 0, 0)
+    if std.os.target() is .MacOs {
+        let buffers = std.hot.try_with_box_mut<Full, Vec<u64>>(m.full, { mut s => std.mem.take(mut s.buffers) }) ?? []
+        for b in buffers {
+            let h = Header {}
+            let _ = Queue.header(mut h, b, 24)
+            let n = std.num.min(h.bytes / 2, PART).to_u64()
+            if n > 0 { let _ = Queue.copy(mut some, h.data, n * 2) }
+            for i in 0..n { out.push(some[i].to_f32() / 32768.0) }
+            let _ = Queue.enqueue(m.queue, b, 0, 0)
+        }
+    } else if std.os.target() is .Linux {
+        if m.queue == 0 { return out }
+        for _ in 0..PARTS {
+            let got = Queue.linux_take(m.queue, mut some, PART)
+            if got <= 0 { break }
+            let n = std.num.min(got.to_u32(), PART).to_u64()
+            for i in 0..n { out.push(some[i].to_f32() / 32768.0) }
+            if got.to_u32() < PART { break }
+        }
     }
     out
 }
 
 pub fn Mic.stop(m: Mic) needs { Queue } {
-    if m.queue != 0 {
-        let _ = Queue.end(m.queue, 1)
-        let _ = Queue.dispose(m.queue, 1)
+    if std.os.target() is .MacOs {
+        if m.queue != 0 {
+            let _ = Queue.end(m.queue, 1)
+            let _ = Queue.dispose(m.queue, 1)
+        }
+        let _ = std.hot.try_box_drop<Full>(m.full)
+    } else if std.os.target() is .Linux {
+        if m.queue != 0 { Queue.linux_stop(m.queue) }
     }
-    let _ = std.hot.try_box_drop<Full>(m.full)
 }

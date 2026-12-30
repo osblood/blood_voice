@@ -1,0 +1,28 @@
+/// Basic microphone capture tests (safe on both audio-capable and headless hosts).
+namespace mic
+
+test "zero handle mic stop and take are safe" {
+    provide { std.sys.Host, Queue } {
+        let m = Mic { queue: 0, full: 0 }
+        assert m.take().len() == 0
+        m.stop()
+    }
+}
+
+test "mic start, take, and stop succeed or report non-zero silent code" {
+    provide { std.sys.Host, Queue } {
+        let started = try {
+            let m = Mic.start()?
+            let samples = m.take()
+            for s in samples { assert s >= -1.0 && s <= 1.0 }
+            m.stop()
+            true
+        } catch {
+            Silent { code } => {
+                assert code != 0
+                false
+            }
+        }
+        let _ = started
+    }
+}

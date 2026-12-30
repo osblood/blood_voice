@@ -16,7 +16,16 @@ check: libs ## Types, style and tests
 	@blood check && blood lint asr && blood lint mic && blood lint hvoice && $(MAKE) --no-print-directory test
 
 test: libs ## The tests. Those of the model need `make models` and `make samples`
-	@blood test --release asr && blood test --release hvoice
+	@blood test --release asr && blood test --release mic && \
+	if [ "$$(uname -s)" = Darwin ]; then blood test --release hvoice; \
+	else $(MAKE) --no-print-directory build && \
+	  (cd "target/window-$$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)" && blood test --release \
+	    "hvoice.Speak asks for the language that was chosen, and Stop ends it" \
+	    "hvoice.words come in, and Clear takes them away" \
+	    "hvoice.a problem is shown, and it is ready again" \
+	    "hvoice.the language stays the chosen one, unless one asks to find it out" \
+	    "hvoice.a cut-off model is refused at every length" \
+	    "hvoice.a new subject is a new paragraph, and a short text is one"); fi
 
 models: ## The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and the small ones: speech, language, paragraphs (77 MB)
 	@mkdir -p $(MODELS)
@@ -35,6 +44,7 @@ help: ## This list
 
 samples: ## Two short recordings for the tests, by the voices of a Mac
 	@mkdir -p $(MODELS)
+	@command -v say >/dev/null 2>&1 || { echo "make samples uses macOS 'say'; on Linux supply a 16 kHz mono WAV and run: hvoice --file sample.wav --lang en" >&2; exit 1; }
 	@say -v Samantha -o $(MODELS)/test_en.wav --data-format=LEI16@16000 "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
 	@say -v Xander -o $(MODELS)/test_nl.wav --data-format=LEI16@22050 "Goedemorgen. Vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
 .PHONY: samples compare compare-setup

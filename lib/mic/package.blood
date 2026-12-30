@@ -1,8 +1,13 @@
-/// `mic`: the microphone of a Mac, as 16 kHz samples, through AudioToolbox. Calls the system from Blood, without C of our own.
+/// `mic`: the microphone, as 16 kHz samples (AudioToolbox on macOS, ALSA via libasound.so.2 on Linux).
 Package {
     name: "mic"
     ffi: .Some { value: Ffi {
-        symbols: ["AudioQueue*", "memcpy"]
+        symbols: ["AudioQueue*", "memcpy", "blood_mic_*"]
         macos: Link { frameworks: ["AudioToolbox", "CoreFoundation"] }
+        linux: Link {
+            c_sources: ["mic_linux.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
     } }
 }

@@ -9,6 +9,8 @@ make compare PART="words names"    # only some parts: words greedy long names la
 
 `make compare` stops with an error at any difference, prints it, and leaves the tables as they were.
 
+On macOS, `make samples` uses `say` to create `test_en.wav` and `test_nl.wav` in `~/hero/var/voice`. On Linux, `make test` runs `asr` and `mic` tests (plus the hostless UI and model tests from the staged window workspace when built), and you can verify end-to-end transcription on any 16 kHz mono PCM WAV with `hvoice --file sample.wav --lang en --paragraphs` (for example, generated with `espeak-ng -w sample.wav "Hello world"` and `ffmpeg -y -i sample.wav -ar 16000 -ac 1 sample_16k.wav`).
+
 # What is compared
 
 tinyasr is the referee. Both programs get the same recording and the same question. **The same** means: each word is equal,

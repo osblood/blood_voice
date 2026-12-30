@@ -16,8 +16,8 @@ The manual: [what it is](docs/blood_voice_manual/01_what_it_is.md), [the window]
 It is a port of [tinyasr](https://github.com/dkaraush/tinyasr) (Rust) to Blood. The models are those of tinyasr.
 
 **What is Blood, and what is not:** all code in this repo is Blood, and the recognizer uses no C and no machine learning
-library. The microphone calls AudioToolbox, a part of macOS. The window is drawn by `ui`, the toolkit that comes with
-Blood, and that has a layer in Objective-C and C between Blood and macOS.
+library. The microphone calls AudioToolbox on macOS and ALSA (`libasound.so.2` via `dlopen`) on Linux. The window is drawn by `ui`, the toolkit that comes with
+Blood, and that has a layer in C/Objective-C between Blood and the OS.
 
 ## Start
 
@@ -69,7 +69,7 @@ a long recording.
 | Folder | What it holds |
 |---|---|
 | `lib/asr` | the recognizer. No dependencies |
-| `lib/mic` | the microphone of a Mac, through AudioToolbox |
+| `lib/mic` | the microphone (AudioToolbox on macOS, ALSA via `libasound.so.2` on Linux) |
 | `app` | `hvoice`: the window, the command line, and the worker that keeps the window free |
 
 In `lib/asr`: `tensors` reads the model file, `matrix` is the arithmetic and `quant` that of 8 bits, `sound` the bands of tone, `speech` the VAD,
@@ -96,7 +96,6 @@ make compare    # against tinyasr, on real voices. Once before: make compare-set
 
 ## Not here yet
 
-- the microphone on Linux
 - languages without spaces (Chinese, Khmer), and models with an LSTM
 
 Licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).
