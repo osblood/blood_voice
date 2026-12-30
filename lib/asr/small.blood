@@ -27,17 +27,17 @@ fn Even.apply(n: Even, mut x: [f32]) {
     }
 }
 
-/// What each of `t` moments takes from the others. `qkv` has 3 d values a moment: what it asks, what it offers, and what it says.
-fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+/// What each of `t` moments takes from the others. `coded`: with 8 bits where that is worth it. `qkv` has 3 d values a moment: what it asks, what it offers, and what it says.
+fn attend(qkv: [f32], t: u64, d: u64, heads: u64, scale: f32, coded: bool) -> Vec<f32> needs { std.tasks.Tasks } {
     let dh = d / heads
     let out = Vec.filled<f32>(t * d, 0.0)
     for h in 0..heads {
         let col = h * dh
         let q = Vec.with_capacity<f32>(t * dh)
         for i in 0..t { for j in 0..dh { q.push(qkv[i * 3 * d + col + j] * scale) } }
-        let att = product(q, t, Packed.rows(qkv, t, dh, 3 * d, d + col), [])
+        let att = if coded { scores(q, t, qkv, dh, 3 * d, d + col) } else { product(q, t, Packed.rows(qkv, t, dh, 3 * d, d + col), []) }
         for i in 0..t { softmax(mut att.slice_mut(i * t, (i + 1) * t)) }
-        let got = product(att, t, Packed.cols(qkv, t, dh, 3 * d, 2 * d + col), [])
+        let got = if coded { weighed(att, t, qkv, dh, 3 * d, 2 * d + col) } else { product(att, t, Packed.cols(qkv, t, dh, 3 * d, 2 * d + col), []) }
         for i in 0..t { for j in 0..dh { out[i * d + col + j] = got[i * dh + j] } }
     }
     out

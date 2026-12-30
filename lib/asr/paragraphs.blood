@@ -248,7 +248,7 @@ fn Paragraphs.chances(p: Paragraphs, sents: Vec<str>, lang: str) -> Vec<(f32, f3
     for l in p.layers {
         let a = h.clone()
         l.n1.apply(mut a)
-        add(mut h, l.o.apply(attend(l.qkv.apply(a, n), n, PAR_D, 4, scale), n))
+        add(mut h, l.o.apply(attend(l.qkv.apply(a, n), n, PAR_D, 4, scale, false), n))
         let f = h.clone()
         l.n2.apply(mut f)
         let up = l.up.apply(f, n)

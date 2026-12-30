@@ -80,7 +80,7 @@ fn Model.parse(move bytes: Vec<u8>) -> Model fails { Bad } {
     let taps = if k2 > 1 { context + 1 - k2 } else { context }
     let conv = four_wide(t.vec("decoder.conv.weight", emb_d * 4 * taps)?, emb_d, taps)
     let join_enc = t.linear("joiner.encoder_proj", true, 0, enc_d)?
-    let jd = join_enc.n()
+    let jd = join_enc.n
     let lasts: Option<Linear> = if t.has("joiner.duration_linear.weight") { .Some(t.linear("joiner.duration_linear", true, 0, jd)?) } else { .None }
     let join_out = read_outputs(t, langs, jd, emb.dims[0])?
     let vad_on = t.texts.lookup("vad_on") ?? "0.5"
@@ -138,12 +138,14 @@ fn read_langs(t: Tensors) -> Vec<Lang> fails { Bad } {
 
 /// For each language the tokens it may write: those of all, those of the first block (English), and its own.
 fn read_outputs(t: Tensors, langs: Vec<Lang>, jd: u64, embedded: u64) -> Vec<Joined> fails { Bad } {
-    let w = t.get("joiner.output_linear.weight")?
-    let vocab = w.dims[0]
+    let vocab = t.rows("joiner.output_linear.weight", jd)?
+    let .Some(place) = t.places.get_view("joiner.output_linear.weight") else { fail short() }
+    let coded = place.bits == 8 && place.row == jd && place.group == jd && jd % 16 == 0
+    let w: Vec<f32> = if coded { [] } else { t.vec("joiner.output_linear.weight", vocab * jd)? }
     let bias = t.vec("joiner.output_linear.bias", vocab)?
     let shared = t.setting("shared", 0, 65536)?
     let size = t.setting("lang_size", 0, 65536)?
-    if w.cols() != jd || shared + size == 0 || shared + langs.len() * size > vocab || vocab > embedded || vocab > t.pieces.len() {
+    if shared + size == 0 || shared + langs.len() * size > vocab || vocab > embedded || vocab > t.pieces.len() {
         fail Bad { why: "model file: the vocabulary has an unexpected shape" }
     }
     let first_for_all = (t.settings.lookup("first_block_all") ?? 1) != 0
@@ -163,12 +165,15 @@ fn read_outputs(t: Tensors, langs: Vec<Lang>, jd: u64, embedded: u64) -> Vec<Joi
         }
         let rows: Vec<f32> = []
         let b: Vec<f32> = []
+        let at: Vec<u64> = []
         for i in ids {
-            rows.append_copy(w.v.slice(i.to_u64() * jd, (i.to_u64() + 1) * jd))
+            if !coded { rows.append_copy(w.slice(i.to_u64() * jd, (i.to_u64() + 1) * jd)) }
             b.push(bias[i.to_u64()])
+            at.push(i.to_u64())
         }
         if ids[0] != 0 { fail Bad { why: "model file: the first token is not the blank" } }
-        all.push(Joined { l: Linear.new(rows, ids.len(), jd, move b), ids: move ids })
+        let l = if coded { Linear { n: ids.len(), k: jd, w: .Fine { w: t.coded(place, at, jd) { q => q } }, b: move b } } else { Linear.new(rows, ids.len(), jd, move b) }
+        all.push(Joined { l: move l, ids: move ids })
     }
     all
 }
@@ -181,10 +186,10 @@ fn gelu(mut x: [f32]) {
 fn Head.load(t: Tensors, enc_d: u64, dec_d: u64) -> Option<Head> fails { Bad } {
     if !t.has("eou_head.e.0.weight") { return .None }
     let e = t.linear("eou_head.e.0", true, 0, enc_d)?
-    let h = e.n()
+    let h = e.n
     let d = t.linear("eou_head.d.0", true, 0, dec_d)?
-    let out0 = t.linear("eou_head.out.0", true, 0, 2 * h + d.n())?
-    let out2 = t.linear("eou_head.out.2", true, 0, out0.n())?
+    let out0 = t.linear("eou_head.out.0", true, 0, 2 * h + d.n)?
+    let out2 = t.linear("eou_head.out.2", true, 0, out0.n)?
     let pos = t.vec("eou_head.pos", HEAD_FRAMES * h)?
     let att = t.linear("eou_head.att", true, 1, h)?
     .Some(Head { e: move e, pos: move pos, att: move att, d: move d, out0: move out0, out2: move out2 })
@@ -194,7 +199,7 @@ fn Head.load(t: Tensors, enc_d: u64, dec_d: u64) -> Option<Head> fails { Bad } {
 fn Head.chance(p: Head, enc: [f32], n: u64, dec: [f32]) -> f32 needs { std.tasks.Tasks } {
     let h = p.e.apply(enc, n)
     gelu(mut h)
-    let d = p.e.n()
+    let d = p.e.n
     for i in 0..n * d { h[i] += p.pos[(HEAD_FRAMES - n) * d + i] }
     let w = p.att.apply(h, n)
     softmax(mut w)
@@ -265,16 +270,15 @@ fn Model.four(m: Model, rows: Vec<u64>) -> Vec<f32> {
     let y = Vec.filled<f32>(d, 0.0)
     let w: [f32] = m.conv
     let emb: [f32] = m.emb
-    for g in 0..d / 4 {
-        let sum = std.simd.f32x4.splat(0.0)
-        for c in 0..4u64 {
-            for k in 0..n {
-                let x = std.simd.f32x4.splat(emb[rows[k] * d + g * 4 + c])
-                sum = std.simd.f32x4.add(sum, std.simd.f32x4.mul(std.simd.f32x4.load_slice(w, (g * 4 * n + c * n + k) * 4), x))
-            }
+    for k in 0..n {
+        let row = emb[rows[k] * d..(rows[k] + 1) * d]
+        for g in 0..d / 4 {
+            let sum = std.simd.f32x4.load_slice(y, g * 4)
+            for c in 0..4u64 { sum = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w, (g * 4 * n + c * n + k) * 4), std.simd.f32x4.splat(row[g * 4 + c]), sum) }
+            std.simd.f32x4.store_slice(sum, mut y, g * 4)
         }
-        std.simd.f32x4.store_slice(std.simd.f32x4.max(sum, std.simd.f32x4.splat(0.0)), mut y, g * 4)
     }
+    for i in 0..d { y[i] = std.f32.max(y[i], 0.0) }
     y
 }
 
@@ -295,7 +299,10 @@ fn largest(x: [f32], from: u64) -> u64 {
 fn joint(enc: [f32], frame: u64, dec: [f32], mut out: Vec<f32>) {
     let d = dec.len()
     let e = enc[frame * d..(frame + 1) * d]
-    for c in 0..d { out.push(tanh(e[c] + dec[c])) }
+    let at = out.len()
+    out.append_copy(dec.to_vec())
+    let o = out.slice_mut(at, at + d)
+    for c in 0..d { o[c] = tanh(e[c] + o[c]) }
 }
 
 /// The likeliest token at each step, up to 3 in a frame.
@@ -338,7 +345,7 @@ fn same(a: Vec<Token>, b: Vec<Token>) -> bool {
 /// Keeps the `width` likeliest texts at each frame. Two ways to the same text count together.
 fn Model.beam(m: Model, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
-    let out = m.join_out[lang].l.n()
+    let out = m.join_out[lang].l.n
     let guesses: Vec<Guess> = []
     guesses.push(Guess { toks: [], dec: m.after([], lang), logp: 0.0 })
     for frame in 0..e.t {
@@ -452,11 +459,55 @@ fn keep_best(mut top: Vec<Next>, n: Next, width: u64) {
     top.truncate(width)
 }
 
+/// What the decoder said after the same last tokens, not long ago.
+struct Recent { keys: Vec<Vec<u32>>, values: Vec<Vec<f32>>, next: u64 = 0 }
+
+const RECENT: u64 = 32
+
+fn Recent.after(mut r: Recent, m: Model, tokens: Vec<Token>, lang: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let key: Vec<u32> = []
+    for i in (if tokens.len() > m.context { tokens.len() - m.context } else { 0 })..tokens.len() { key.push(tokens[i].id) }
+    for i in 0..r.keys.len() { if r.keys[i] == key { return r.values[i].clone() } }
+    let v = m.after(tokens, lang)
+    if r.keys.len() < RECENT {
+        r.keys.push(move key)
+        r.values.push(v.clone())
+        return v
+    }
+    r.keys[r.next] = move key
+    r.values[r.next] = v.clone()
+    r.next = (r.next + 1) % RECENT
+    v
+}
+
+/// The best `width` tokens of a row, the best first. `more`: the scores with what names add.
+fn best_tokens(row: [f32], more: [f32], sum: f32, width: u64) -> Vec<Next> {
+    let top: Vec<Next> = []
+    let k: u64 = 0
+    while k < more.len() {
+        let end = std.num.min(k + 16, more.len())
+        // Mostly none of these 16 is good enough, and one look tells it.
+        if top.len() == width && end == k + 16 {
+            let high = std.simd.f32x8.max(std.simd.f32x8.load_slice(more, k), std.simd.f32x8.load_slice(more, k + 8))
+            if !(std.simd.f32x8.reduce_max(high) - sum > top[width - 1].score) {
+                k = end
+                continue
+            }
+        }
+        for i in k..end {
+            if top.len() < width || more[i] - sum > top[width - 1].score { keep_best(mut top, Next { score: more[i] - sum, guess: 0, token: i, logp: row[i] - sum }, width) }
+        }
+        k = end
+    }
+    top
+}
+
 /// `beam` for a model that says how many frames each token lasts: guesses wait at the frame where they go on.
 fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, names: Option<Names>) -> Vec<Token> needs { std.tasks.Tasks } {
     let enc = m.join_enc.apply(e.v, e.t)
-    let out = m.join_out[lang].l.n()
-    let long_n = lasts.n()
+    let out = m.join_out[lang].l.n
+    let long_n = lasts.n
+    let recent = Recent { keys: [], values: [] }
     let waiting: Vec<Vec<Guess>> = []
     // One more than there are frames: that is the end.
     for _ in 0..e.t + 1 { waiting.push([]) }
@@ -472,7 +523,7 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, n
             let h: Vec<f32> = []
             for o in order {
                 // The decoder has not looked at a new guess before it is among the best.
-                if now[o.guess].dec.len() == 0 { now[o.guess].dec = m.after(now[o.guess].toks, lang) }
+                if now[o.guess].dec.len() == 0 { now[o.guess].dec = recent.after(m, now[o.guess].toks, lang) }
                 joint(enc, frame, now[o.guess].dec, mut h)
             }
             let logits = m.join_out[lang].l.apply(h, order.len())
@@ -483,12 +534,11 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, n
                 let long = longs[r * long_n..(r + 1) * long_n]
                 let sum = log_sum(row)
                 let long_sum = log_sum(long)
-                let top: Vec<Next> = []
-                let more = row.to_vec()
-                if names is .Some(l) { l.weigh(g.name, mut more) }
-                for k in 0..out {
-                    if top.len() < width || more[k] - sum > top[width - 1].score { keep_best(mut top, Next { score: more[k] - sum, guess: 0, token: k, logp: row[k] - sum }, width) }
-                }
+                let top = if names is .Some(l) {
+                    let more = row.to_vec()
+                    l.weigh(g.name, mut more)
+                    best_tokens(row, more, sum, width)
+                } else { best_tokens(row, row, sum, width) }
                 // Here `guess` is the number of frames.
                 let ways: Vec<Next> = []
                 for n in top {
@@ -499,11 +549,9 @@ fn Model.beam_long(m: Model, lasts: Linear, e: Meaning, lang: u64, width: u64, n
                 }
                 for n in ways {
                     let id = m.join_out[lang].ids[n.token]
-                    let next = g.clone()
-                    next.logp = n.score
+                    let next = Guess { toks: g.toks.clone(), dec: if id == 0 { g.dec.clone() } else { [] }, logp: n.score, name: g.name }
                     if id != 0 {
                         next.toks.push(Token { id, frame, logp: n.logp })
-                        next.dec = []
                         if names is .Some(l) { next.name = l.step(g.name, n.token).0 }
                     }
                     if n.guess == 0 { join_guess(mut stay, move next) } else { join_guess(mut waiting[std.num.min(frame + n.guess, e.t)], move next) }

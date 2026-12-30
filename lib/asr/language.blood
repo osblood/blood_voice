@@ -49,9 +49,19 @@ fn Cursor.values(mut c: Cursor, b: [u8], rows: u64, cols: u64) -> Vec<f32> fails
 }
 
 fn Cursor.layer(mut c: Cursor, b: [u8], n: u64, k: u64, bias: bool) -> Linear fails { Bad } {
+    let start = c.at
     let w = c.values(b, n, k)?
     let o: Vec<f32> = if bias { c.values(b, n, 1)? } else { [] }
-    Linear.new(w, n, k, move o)
+    let group = if b[start] == 1 { u32_at(b, start + 9).to_u64() } else { 0 }
+    if group == 0 || group % 16 != 0 || k % group != 0 { return Linear.new(w, n, k, move o) }
+    // Weights of 4 bits stay codes: after the kind, the shape and the group come the scales, and then the codes.
+    let q = Quant.room(n, k, group)
+    let codes = start + 13 + n * k / group * 2
+    for j in 0..n {
+        for p in 0..k { q.w[q.place(j, p)] = (nibble(b, codes, j * k + p).to_i32() & 255).to_u8() }
+        for g in 0..k / group { q.s[q.scale_place(j, g)] = half_at(b, start + 13 + (j * (k / group) + g) * 2) }
+    }
+    Linear { n, k, w: .Coded { w: move q }, b: move o }
 }
 
 fn Cursor.norm(mut c: Cursor, b: [u8], d: u64) -> Even fails { Bad } {
@@ -262,7 +272,7 @@ fn Detector.chances(l: Detector, speech: [f32]) -> Vec<f32> needs { std.tasks.Ta
             all.append_copy(k.slice(i * l.d, (i + 1) * l.d))
             all.append_copy(v.slice(i * l.d, (i + 1) * l.d))
         }
-        add(mut y, layer.o.apply(attend(all, t, l.d, l.heads, scale), t))
+        add(mut y, layer.o.apply(attend(all, t, l.d, l.heads, scale, true), t))
         let f = y.clone()
         layer.n2.apply(mut f)
         let wide = layer.up.apply(f, t)

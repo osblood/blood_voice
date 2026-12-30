@@ -5,22 +5,18 @@ namespace asr
 const FREQS: u64 = 64
 
 /// swash(x) = softplus(4 x - 1) / 4 - 0.08 x - 0.0783, for each value.
-fn swash(mut all: [f32]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut all, share(all.len(), all.len() * 20)) { _, mut x => for i in 0..x.len() {
+@inline(always)
+fn swash(mut x: [f32]) {
+    for i in 0..x.len() {
         let y = 4.0 * x[i] - 1.0
         x[i] = 0.25 * (std.f32.max(y, 0.0) + ln(1.0 + exp(-std.f32.abs(y)))) - 0.08 * x[i] - 0.07831542
-    } }
+    }
 }
 
-fn silu(mut all: [f32]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut all, share(all.len(), all.len() * 10)) { _, mut x => for i in 0..x.len() { x[i] = x[i] * sigmoid(x[i]) } }
-}
+@inline(always)
+fn silu(mut x: [f32]) { for i in 0..x.len() { x[i] = x[i] * sigmoid(x[i]) } }
 
-fn mean_square(x: [f32]) -> f32 {
-    let s: f32 = 0.0
-    for v in x { s += v * v }
-    s / x.len().to_f32()
-}
+fn mean_square(x: [f32]) -> f32 { squares(x) / x.len().to_f32() }
 
 /// Each row to the same loudness.
 @derive(Copy)
@@ -101,9 +97,16 @@ fn tones(t: u64) -> Vec<f32> {
 }
 
 fn Feed.silu_to(f: Feed, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
-    let h = f.inp.apply(x, t)
+    let d = f.inp.k
+    let rows = share(t, t * d * f.inp.n)
+    std.tasks.par_for_chunks_mut(mut x, rows * d) { _, mut part => f.silu_here(mut part) }
+}
+
+fn Feed.silu_here(f: Feed, mut x: [f32]) {
+    let m = x.len() / f.inp.k
+    let h = f.inp.here(x, m)
     silu(mut h)
-    add(mut x, f.out.apply(h, t))
+    add(mut x, f.out.here(h, m))
 }
 
 struct Look { norm: Rms, qkp: Linear, place: Vec<f32>, vg: Linear, mean: Vec<f32>, out: Linear, heads: u64, qd: u64, pd: u64, vd: u64 }
@@ -113,7 +116,7 @@ fn Look.add_to(a: Look, mut x: [f32], orig: Vec<f32>, t: u64, tones: Packed) nee
     let h = a.heads
     let vdim = h * a.vd
     let xq = orig.clone()
-    a.norm.apply(mut xq, a.qkp.w.k)
+    a.norm.apply(mut xq, a.qkp.k)
     let y = a.qkp.apply(xq, t)
     let place = product(a.place, h * a.pd, tones, [])
     let vg = a.vg.apply(x, t)
@@ -127,22 +130,29 @@ fn Look.add_to(a: Look, mut x: [f32], orig: Vec<f32>, t: u64, tones: Packed) nee
     for p in parts { weights.append_copy(p) }
     let o = mix(weights, h, t, v, a.vd)
     add_means(mut o, v, a.mean)
-    for i in 0..t {
-        let r = vg[(i * 3 + 2) * vdim..(i * 3 + 3) * vdim]
-        for c in 0..vdim { o[i * vdim + c] = o[i * vdim + c] * sigmoid(r[c]) }
+    let d = a.out.n
+    let rows = share(t, t * d * vdim)
+    std.tasks.par_for_chunks_mut(mut x, rows * d) { q, mut part =>
+        let m = part.len() / d
+        let gated = o[q * rows * vdim..(q * rows + m) * vdim].to_vec()
+        for i in 0..m {
+            let at = q * rows + i
+            let r = vg[(at * 3 + 2) * vdim..(at * 3 + 3) * vdim]
+            for c in 0..vdim { gated[i * vdim + c] = gated[i * vdim + c] * sigmoid(r[c]) }
+        }
+        add(mut part, a.out.here(gated, m))
     }
-    add(mut x, a.out.apply(o, t))
 }
 
 /// Where one head looks: t x t.
 fn Look.head(a: Look, hh: u64, y: [f32], place: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let h = a.heads
-    let w = a.qkp.n()
+    let w = a.qkp.n
     let lags = 2 * t - 1
     let by = 1.0 / std.f32.sqrt(a.qd.to_f32())
     let q = Vec.filled<f32>(t * a.qd, 0.0)
     for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + hh * a.qd + c] * by } }
-    let score = product(q, t, Packed.rows(y, t, a.qd, w, (h + hh) * a.qd), [])
+    let score = scores(q, t, y, a.qd, w, (h + hh) * a.qd)
     for i in 0..t {
         for c in 0..a.pd { add_scaled(mut score, i * t, y[i * w + 2 * h * a.qd + hh * a.pd + c], place, (hh * a.pd + c) * lags + t - 1 - i, t) }
         softmax(mut score.slice_mut(i * t, (i + 1) * t))
@@ -155,27 +165,29 @@ struct Past { inp: Linear, w: Vec<f32>, mean: Vec<f32>, out: Linear, k: u64, ff:
 
 fn Past.add_to(p: Past, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
     let d = p.mean.len()
+    let e = p.inp.k
     let xs = x.to_vec()
     for i in 0..xs.len() { xs[i] = xs[i] * 3.0 }
     let z = p.inp.apply(xs, t)
-    let v = Vec.filled<f32>(t * d, 0.0)
-    for i in 0..t { for c in 0..d { v[i * d + c] = z[i * 2 * d + c] } }
-    let h = Vec.filled<f32>(t * d, 0.0)
-    let rows = share(t, t * d * p.k)
-    std.tasks.par_for_chunks_mut(mut h.slice_mut(0, t * d), rows * d) { q, mut part =>
-        for r in 0..part.len() / d {
+    let v = Vec.with_capacity<f32>(t * d)
+    for i in 0..t { v.append_copy(z.slice(i * 2 * d, (i * 2 + 1) * d)) }
+    let means = Vec.filled<f32>(t * d, 0.0)
+    add_means(mut means, v, p.mean)
+    let rows = share(t, t * d * d)
+    std.tasks.par_for_chunks_mut(mut x, rows * e) { q, mut part =>
+        let m = part.len() / e
+        let h = Vec.filled<f32>(m * d, 0.0)
+        for r in 0..m {
             let i = q * rows + r
-            for j in 0..p.k { if i + j + 1 >= p.k { add_times(mut part, r * d, p.w, j * d, v, (i + j + 1 - p.k) * d, d) } }
+            for j in 0..p.k { if i + j + 1 >= p.k { add_times(mut h, r * d, p.w, j * d, v, (i + j + 1 - p.k) * d, d) } }
+            let more = means[i * d..(i + 1) * d]
+            let gate = z[(i * 2 + 1) * d..(i * 2 + 2) * d]
+            for c in 0..d { h[r * d + c] = (h[r * d + c] + more[c]) * sigmoid(gate[c]) }
         }
+        silu(mut h)
+        add(mut part, p.out.here(h, m))
+        p.ff.silu_here(mut part)
     }
-    add_means(mut h, v, p.mean)
-    for i in 0..t {
-        let r = z[(i * 2 + 1) * d..(i * 2 + 2) * d]
-        for c in 0..d { h[i * d + c] = h[i * d + c] * sigmoid(r[c]) }
-    }
-    silu(mut h)
-    add(mut x, p.out.apply(h, t))
-    p.ff.silu_to(mut x, t)
 }
 
 struct ZapLayer { ff: Feed, look: Look, past: Option<Past>, norm: Running }
@@ -204,8 +216,13 @@ fn ZapLayer.forward(l: ZapLayer, mut x: Vec<f32>, t: u64, tones: Packed) needs {
     l.ff.silu_to(mut x, t)
     l.look.add_to(mut x, orig, t, tones)
     if l.past is .Some(p) { p.add_to(mut x, t) }
-    for i in 0..x.len() { x[i] = orig[i] + 0.25 * (x[i] - orig[i]) }
-    let d = x.len() / t
+    let n = x.len()
+    {
+        let y = x.slice_mut(0, n)
+        let o = orig[0..n]
+        for i in 0..n { y[i] = o[i] + 0.25 * (y[i] - o[i]) }
+    }
+    let d = n / t
     l.norm.apply(mut x, d)
 }
 
@@ -262,7 +279,7 @@ fn Zapformer.load(t: Tensors) -> Zapformer fails { Bad } {
         stacks.push(ZapStack {
             ds
             d
-            down: Linear.new(w, d, d0 * ds, [])
+            down: t.linear("$base.proj", false, d, d0 * ds)?
             up: Linear.new(transpose(w, d, d0 * ds), d0 * ds, d, [])
             scale: t.vec("$base.input_scale", 1)?[0]
             keep: t.vec("$base.residual_scales", layers.len() + 1)?

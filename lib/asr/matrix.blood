@@ -102,7 +102,10 @@ const SMALL: u64 = 400000
 
 /// Rows in each part, a multiple of 4, for `par_for_chunks_mut`: all of them when the step takes so little `work` that it is
 /// not worth sharing. Each row is made by one core, so the result is the same for any number of them.
-fn share(rows: u64, work: u64) -> u64 { if work < SMALL { std.num.max(rows, 1) } else { (rows / PARTS / 4 + 1) * 4 } }
+fn share(rows: u64, work: u64) -> u64 { if work < SMALL { std.num.max(rows, 1) } else { (rows / parts(work) / 4 + 1) * 4 } }
+
+/// In how many parts work of this size is cut: each large enough to be worth a core.
+fn parts(work: u64) -> u64 { std.num.min(work * 2 / SMALL, PARTS) }
 
 /// m rows of `a` (w.k each) times the weights, plus `bias` when it is not empty: m rows of w.n.
 fn product(a: [f32], m: u64, w: Packed, bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -170,14 +173,33 @@ fn some_rows(a: [f32], from: u64, w: Packed, bias: [f32], mut o: [f32]) {
     }
 }
 
-/// A layer of a network: x W + b.
-struct Linear { w: Packed, b: Vec<f32> }
+/// How the weights of a layer are kept: as f32, as 8 bits, or as 8 bits for an input of 16.
+enum Weights { Real { w: Packed }, Coded { w: Quant }, Fine { w: Quant } }
 
-fn Linear.new(w: [f32], n: u64, k: u64, move b: Vec<f32>) -> Linear { Linear { w: Packed.rows(w, n, k, k, 0), b: move b } }
+/// A layer of a network: x W + b, for n outputs of k inputs.
+struct Linear { n: u64, k: u64, w: Weights, b: Vec<f32> }
 
-fn Linear.n(l: Linear) -> u64 { l.w.n }
+fn Linear.new(w: [f32], n: u64, k: u64, move b: Vec<f32>) -> Linear { Linear { n, k, w: .Real { w: Packed.rows(w, n, k, k, 0) }, b: move b } }
 
-fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { std.tasks.Tasks } { product(x, m, l.w, l.b) }
+fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    match l.w {
+        .Real { w } => product(x, m, w, l.b)
+        .Coded { w } => w.times(x, m, l.b)
+        .Fine { w } => w.times_fine(x, m, l.b)
+    }
+}
+
+/// The same on this core alone: for a part of the rows, inside a step that is shared out already.
+fn Linear.here(l: Linear, x: [f32], m: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(m * l.n, 0.0)
+    if m == 0 { return out }
+    match l.w {
+        .Real { w } => some_rows(x, 0, w, l.b, mut out.slice_mut(0, m * l.n))
+        .Coded { w } => w.here(x, l.b, mut out.slice_mut(0, m * l.n))
+        .Fine { w } => w.here_fine(x, l.b, mut out.slice_mut(0, m * l.n))
+    }
+    out
+}
 
 /// e^x, as 2^i times a polynomial (off by at most 1 in 10,000, as in tinyasr). No branches, so that a loop over it becomes SIMD.
 @inline(always) @overflow(wrap)
@@ -208,25 +230,22 @@ fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp(-x)) }
 fn tanh(x: f32) -> f32 { 1.0 - 2.0 / (exp(2.0 * x) + 1.0) }
 
 /// softplus(x - shift) - 0.08 x - c, for each value.
-fn swoosh(mut all: [f32], shift: f32, c: f32) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut all, share(all.len(), all.len() * 20)) { _, mut x => for i in 0..x.len() {
+@inline(always)
+fn swoosh(mut x: [f32], shift: f32, c: f32) {
+    for i in 0..x.len() {
         let y = x[i] - shift
         x[i] = std.f32.max(y, 0.0) + ln(1.0 + exp(-std.f32.abs(y))) - 0.08 * x[i] - c
-    } }
+    }
 }
 
-fn swoosh_l(mut x: [f32]) needs { std.tasks.Tasks } { swoosh(mut x, 4.0, 0.035) }
+fn swoosh_l(mut x: [f32]) { swoosh(mut x, 4.0, 0.035) }
 
-fn swoosh_r(mut x: [f32]) needs { std.tasks.Tasks } { swoosh(mut x, 1.0, 0.3132617) }
+fn swoosh_r(mut x: [f32]) { swoosh(mut x, 1.0, 0.3132617) }
 
 fn softmax(mut x: [f32]) {
     let m = max_of(x)
-    let sum: f32 = 0.0
-    for i in 0..x.len() {
-        x[i] = exp(x[i] - m)
-        sum += x[i]
-    }
-    let inv = 1.0 / sum
+    for i in 0..x.len() { x[i] = exp(x[i] - m) }
+    let inv = 1.0 / sum_of(x)
     for i in 0..x.len() { x[i] = x[i] * inv }
 }
 
@@ -247,9 +266,37 @@ fn max_of(x: [f32]) -> f32 {
 /// ln of the sum of e^x.
 fn log_sum(x: [f32]) -> f32 {
     let m = max_of(x)
-    let sum: f32 = 0.0
-    for v in x { sum += exp(v - m) }
-    m + std.f32.ln(sum)
+    let e = Vec.filled<f32>(x.len(), 0.0)
+    for i in 0..x.len() { e[i] = exp(x[i] - m) }
+    m + std.f32.ln(sum_of(e))
+}
+
+fn sum_of(x: [f32]) -> f32 {
+    let whole = x.len() / 8 * 8
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < whole {
+        sum = std.simd.f32x8.add(sum, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(sum)
+    for j in whole..x.len() { s += x[j] }
+    s
+}
+
+/// The sum of the squares.
+fn squares(x: [f32]) -> f32 {
+    let whole = x.len() / 8 * 8
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < whole {
+        let v = std.simd.f32x8.load_slice(x, i)
+        sum = std.simd.f32x8.fma(v, v, sum)
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(sum)
+    for j in whole..x.len() { s += x[j] * x[j] }
+    s
 }
 
 /// y += x, over the whole of both.

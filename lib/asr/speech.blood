@@ -185,7 +185,7 @@ fn Vad.chunk(v: Vad, mut s: Heard, x: [f32]) -> f32 needs { std.tasks.Tasks } {
         h = c.l.apply(col, to)
         for i in 0..h.len() { h[i] = std.f32.max(h[i], 0.0) }
         t = to
-        ch = c.l.n()
+        ch = c.l.n
     }
     let g = v.ih.apply(h, 1)
     add(mut g, v.hh.apply(s.h, 1))

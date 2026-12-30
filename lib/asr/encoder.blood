@@ -50,14 +50,29 @@ struct Feed { inp: Linear, out: Linear }
 
 fn Feed.load(t: Tensors, name: str, d: u64) -> Feed fails { Bad } {
     let inp = t.linear("$name.in_proj", true, 0, d)?
-    let out = t.linear("$name.out_proj", true, d, inp.n())?
+    let out = t.linear("$name.out_proj", true, d, inp.n)?
     Feed { inp: move inp, out: move out }
 }
 
+/// The whole layer for some rows at a time: so the cores are called only once.
 fn Feed.add_to(f: Feed, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
-    let h = f.inp.apply(x, t)
-    swoosh_l(mut h)
-    add(mut x, f.out.apply(h, t))
+    let d = f.inp.k
+    let rows = share(t, t * d * f.inp.n)
+    std.tasks.par_for_chunks_mut(mut x, rows * d) { _, mut part =>
+        let m = part.len() / d
+        let h = f.inp.here(part, m)
+        swoosh_l(mut h)
+        add(mut part, f.out.here(h, m))
+    }
+}
+
+/// x += out(v), some rows at a time.
+fn Linear.add_to(l: Linear, mut x: [f32], v: [f32], t: u64) needs { std.tasks.Tasks } {
+    let rows = share(t, t * l.k * l.n / 2)
+    std.tasks.par_for_chunks_mut(mut x, rows * l.n) { i, mut part =>
+        let m = part.len() / l.n
+        add(mut part, l.here(v[i * rows * l.k..(i * rows + m) * l.k], m))
+    }
 }
 
 /// Which frames look at which: heads x t x t.
@@ -65,7 +80,7 @@ struct Attention { inp: Linear, pos: Linear, heads: u64, qd: u64, pd: u64 }
 
 fn Attention.weights(a: Attention, x: [f32], t: u64, places: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let y = a.inp.apply(x, t)
-    let w = a.inp.n()
+    let w = a.inp.n
     let qdim = a.heads * a.qd
     let np = 2 * t - 1
     let p = a.pos.apply(places, np)
@@ -81,7 +96,7 @@ fn Attention.head(a: Attention, h: u64, y: [f32], w: u64, p: [f32], t: u64, qdim
     let q = Vec.filled<f32>(t * a.qd, 0.0)
     let runs = Vec.filled<f32>(a.pd * np, 0.0)
     for i in 0..t { for c in 0..a.qd { q[i * a.qd + c] = y[i * w + h * a.qd + c] } }
-    let score = product(q, t, Packed.rows(y, t, a.qd, w, qdim + h * a.qd), [])
+    let score = scores(q, t, y, a.qd, w, qdim + h * a.qd)
     // Frame i sees frame j at place t - 1 - i + j.
     for n in 0..np { for c in 0..a.pd { runs[c * np + n] = p[(n * a.heads + h) * a.pd + c] } }
     for i in 0..t {
@@ -101,9 +116,9 @@ fn upto(n: u64) -> Vec<u64> {
 /// For each head its weights (t x t, one after another) times its d columns of `v`.
 fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let w = heads * d
-    if heads == 1 { return product(weights[0..t * t], t, Packed.cols(v, t, d, d, 0), []) }
+    if heads == 1 { return weighed(weights[0..t * t], t, v, d, d, 0) }
     let out = Vec.filled<f32>(t * w, 0.0)
-    let parts = std.tasks.par_map(upto(heads)) { h => product(weights[h * t * t..(h + 1) * t * t], t, Packed.cols(v, t, d, w, h * d), []) }
+    let parts = std.tasks.par_map(upto(heads)) { h => weighed(weights[h * t * t..(h + 1) * t * t], t, v, d, w, h * d) }
     for h in 0..heads {
         let o: [f32] = parts[h]
         for i in 0..t { for c in 0..d { out[i * w + h * d + c] = o[i * d + c] } }
@@ -113,13 +128,13 @@ fn mix(weights: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs {
 
 fn Feed.look(f: Feed, mut x: [f32], t: u64, weights: [f32], heads: u64) needs { std.tasks.Tasks } {
     let v = f.inp.apply(x, t)
-    add(mut x, f.out.apply(mix(weights, heads, t, v, f.inp.n() / heads), t))
+    f.out.add_to(mut x, mix(weights, heads, t, v, f.inp.n / heads), t)
 }
 
 /// The same with a gate before and after, and only the first head.
 fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) needs { std.tasks.Tasks } {
     let z = f.inp.apply(x, t)
-    let d = f.inp.n() / 3
+    let d = f.inp.n / 3
     let v = Vec.filled<f32>(t * d, 0.0)
     for i in 0..t {
         let r = z[i * 3 * d..(i + 1) * 3 * d]
@@ -130,7 +145,7 @@ fn Feed.gated(f: Feed, mut x: [f32], t: u64, weights: [f32]) needs { std.tasks.T
         let r = z[(i * 3 + 2) * d..(i * 3 + 3) * d]
         for c in 0..d { o[i * d + c] = o[i * d + c] * r[c] }
     }
-    add(mut x, f.out.apply(o, t))
+    f.out.add_to(mut x, o, t)
 }
 
 /// A convolution in time, each channel by itself: one part that sees only the past, and one that sees both sides.
@@ -157,17 +172,25 @@ fn Conv.load(t: Tensors, name: str, d: u64, k: u64) -> Conv fails { Bad } {
 
 fn Conv.add_to(v: Conv, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
     let d = v.d
-    let z = v.inp.apply(x, t)
     let g = Vec.filled<f32>(t * d, 0.0)
-    for i in 0..t {
-        let r = z[i * 2 * d..(i + 1) * 2 * d]
-        for c in 0..d { g[i * d + c] = r[c] * sigmoid(r[d + c]) }
+    let rows = share(t, t * d * d)
+    let from: [f32] = x
+    std.tasks.par_for_chunks_mut(mut g.slice_mut(0, t * d), rows * d) { i, mut part =>
+        let m = part.len() / d
+        let z = v.inp.here(from[i * rows * d..(i * rows + m) * d], m)
+        for q in 0..m {
+            let a = z[q * 2 * d..(q * 2 + 1) * d]
+            let b = z[(q * 2 + 1) * d..(q * 2 + 2) * d]
+            for c in 0..d { part[q * d + c] = a[c] * sigmoid(b[c]) }
+        }
     }
-    let y = Vec.filled<f32>(t * d, 0.0)
-    let rows = share(t, t * d * v.k * 2)
-    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, t * d), rows * d) { i, mut part => v.rows(g, t, i * rows, mut part) }
-    swoosh_r(mut y)
-    add(mut x, v.out.apply(y, t))
+    std.tasks.par_for_chunks_mut(mut x, rows * d) { i, mut part =>
+        let m = part.len() / d
+        let y = Vec.filled<f32>(m * d, 0.0)
+        v.rows(g, t, i * rows, mut y.slice_mut(0, m * d))
+        swoosh_r(mut y)
+        add(mut part, v.out.here(y, m))
+    }
 }
 
 /// The two parts together, for the frames from `from` on, as many as fit in `y`.
@@ -267,7 +290,7 @@ const CH: u64 = 128
 
 /// A 3 x 3 convolution of t x f x cin, with `pf` bands of zeros at both sides, then swoosh, or swash in a Zapformer.
 fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bool) -> Vec<f32> needs { std.tasks.Tasks } {
-    let cin = l.w.k / 9
+    let cin = l.k / 9
     let rows = (t - 3) / st + 1
     let cols = (f + 2 * pf - 3) / sf + 1
     let col = Vec.filled<f32>(rows * cols * 9 * cin, 0.0)
@@ -284,9 +307,20 @@ fn conv3(x: [f32], t: u64, f: u64, l: Linear, st: u64, sf: u64, pf: u64, zap: bo
             }
         }
     }
-    let y = l.apply(col, rows * cols)
-    if zap { swash(mut y) } else { swoosh_r(mut y) }
-    y
+    curved(l, col, rows * cols, zap)
+}
+
+/// The layer, then swoosh, or swash in a Zapformer.
+fn curved(l: Linear, x: [f32], m: u64, zap: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(m * l.n, 0.0)
+    let rows = share(m, m * l.n * (l.k + 20))
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, m * l.n), rows * l.n) { i, mut part =>
+        let some = part.len() / l.n
+        let y = l.here(x[i * rows * l.k..(i * rows + some) * l.k], some)
+        if zap { swash(mut y) } else { swoosh_r(mut y) }
+        for q in 0..part.len() { part[q] = y[q] }
+    }
+    out
 }
 
 /// The frames after the front, for `t` frames of the filterbank.
@@ -300,14 +334,19 @@ fn Front.apply(e: Front, x: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks }
     let r = conv3(b, half, 39, e.c2, 1, 2, 0, zap)
     let n = front_frames(t)
     let row = WIDE * CH
-    let y = Vec.filled<f32>(n * row, 0.0)
+    let d = e.out.n
+    let o = Vec.filled<f32>(n * d, 0.0)
     let rows = share(n, n * row * 49)
-    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n * row), rows * row) { i, mut part => e.rows(r, n, i * rows, mut part) }
-    let h = e.pw1.apply(y, n * WIDE)
-    if zap { swash(mut h) } else { swoosh_l(mut h) }
-    let z = e.pw2.apply(h, n * WIDE)
-    add(mut z, r)
-    let o = e.out.apply(z, n)
+    std.tasks.par_for_chunks_mut(mut o.slice_mut(0, n * d), rows * d) { i, mut part =>
+        let m = part.len() / d
+        let y = Vec.filled<f32>(m * row, 0.0)
+        e.rows(r, n, i * rows, mut y.slice_mut(0, m * row))
+        let h = e.pw1.here(y, m * WIDE)
+        if zap { swash(mut h) } else { swoosh_l(mut h) }
+        let z = e.pw2.here(h, m * WIDE)
+        add(mut z, r[i * rows * row..(i * rows + m) * row])
+        add(mut part, e.out.here(z, m))
+    }
     if e.norm is .Some(norm) { norm.apply(mut o) } else { for i in 0..o.len() { o[i] = o[i] * 0.15 } }
     o
 }
@@ -337,14 +376,14 @@ fn Front.load(t: Tensors, d0: u64, names: [str], a: u64, b: u64, move norm: Opti
     let next = "encoder_embed.convnext"
     let pw1 = t.linear("$next.pointwise_conv1", true, 0, CH)?
     Front {
-        c0: t.linear_from("$conv.${names[0]}", a, 9, { p => p })?
-        c1: t.linear_from("$conv.${names[1]}", b, 9 * a, { p => p % a * 9 + p / a })?
-        c2: t.linear_from("$conv.${names[2]}", CH, 9 * b, { p => p % b * 9 + p / b })?
+        c0: t.linear_from("$conv.${names[0]}", a, 9, false, { p => p })?
+        c1: t.linear_from("$conv.${names[1]}", b, 9 * a, false, { p => p % a * 9 + p / a })?
+        c2: t.linear_from("$conv.${names[2]}", CH, 9 * b, false, { p => p % b * 9 + p / b })?
         deep: transpose(t.vec("$next.depthwise_conv.weight", CH * 49)?, CH, 49)
         deep_b: t.vec("$next.depthwise_conv.bias", CH)?
-        pw2: t.linear("$next.pointwise_conv2", true, CH, pw1.n())?
+        pw2: t.linear("$next.pointwise_conv2", true, CH, pw1.n)?
         pw1: move pw1
-        out: t.linear_from("encoder_embed.out", d0, WIDE * CH, { p => p % CH * WIDE + p / CH })?
+        out: t.linear_from("encoder_embed.out", d0, WIDE * CH, true, { p => p % CH * WIDE + p / CH })?
         norm: move norm
     }
 }

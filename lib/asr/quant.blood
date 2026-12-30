@@ -1,0 +1,513 @@
+/// The matrix product on numbers of 8 bits, as tinyasr does it on a Mac: the same rounding, the same scales, and sums in
+/// the same order. The weights of the file are 8 or 4 bits already. What is multiplied with them is rounded to 8 bits
+/// for each row and each group, or to 16 bits where 8 would cost accuracy.
+///
+/// Weights lie in panels of 16 outputs: for every 4 inputs the 4 weights of output 0, of output 1, and so on. One
+/// instruction (`sdot`) multiplies 16 of them with 4 inputs of a row, that lie there four times.
+namespace asr
+
+struct Quant { n: u64, k: u64, g: u64, w: Vec<u8>, s: Vec<f32> }
+
+/// Rows rounded to codes: each 4 of them four times. `s`: a scale for each row and group.
+struct Codes { q: Vec<u8>, s: Vec<f32> }
+
+/// Empty weights for n outputs of k inputs. `g` inputs share a scale: it divides k, and is a multiple of 16.
+fn Quant.room(n: u64, k: u64, g: u64) -> Quant {
+    Quant { n, k, g, w: Vec.filled<u8>(panels(n) * k * NR, 0u8), s: Vec.filled<f32>(panels(n) * (k / g) * NR, 0.0) }
+}
+
+/// Where the weight of output j for input p lies.
+@inline(always)
+fn Quant.place(q: Quant, j: u64, p: u64) -> u64 { (j / NR * q.k + p / 4 * 4) * NR + j % NR * 4 + p % 4 }
+
+@inline(always)
+fn Quant.scale_place(q: Quant, j: u64, c: u64) -> u64 { (j / NR * (q.k / q.g) + c) * NR + j % NR }
+
+/// The largest size of a value.
+fn largest_size(x: [f32]) -> f32 {
+    let whole = x.len() / 8 * 8
+    let best = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < whole {
+        best = std.simd.f32x8.max(best, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i)))
+        i += 8
+    }
+    let m = std.simd.f32x8.reduce_max(best)
+    for j in whole..x.len() { m = std.f32.max(m, std.f32.abs(x[j])) }
+    m
+}
+
+/// x * by, rounded to whole numbers from -127 to 127.
+@inline(always)
+fn round_to(x: [f32], by: f32, mut out: [u8]) { for i in 0..x.len() { out[i] = (std.f32.round(x[i] * by).to_i32_sat() & 255).to_u8() } }
+
+/// Weights that are made on the spot, for a product of two things that were heard: output j, inputs p.. of one group.
+fn Quant.put(mut q: Quant, j: u64, c: u64, x: [f32]) {
+    let m = largest_size(x)
+    let codes: [u8; 64] = [0u8; 64]
+    round_to(x, if m > 0.0 { 127.0 / m } else { 0.0 }, mut codes[0..x.len()])
+    let at = q.scale_place(j, c)
+    q.s[at] = m / 127.0
+    let to = q.place(j, c * q.g)
+    for f in 0..x.len() / 4 { for l in 0..4u64 { q.w[to + f * 4 * NR + l] = codes[f * 4 + l] } }
+}
+
+/// Puts each 4 codes four times in a row.
+fn fourfold(x: [u8], mut out: [u8]) {
+    let i0 = std.simd.u8x16.from_array([0u8, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3])
+    let more = std.simd.u8x16.splat(4u8)
+    let i1 = std.simd.u8x16.sat_add(i0, more)
+    let i2 = std.simd.u8x16.sat_add(i1, more)
+    let i3 = std.simd.u8x16.sat_add(i2, more)
+    for i in 0..x.len() / 16 {
+        let v = std.simd.u8x16.load(x, i * 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, i0), mut out, i * 64)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, i1), mut out, i * 64 + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, i2), mut out, i * 64 + 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, i3), mut out, i * 64 + 48)
+    }
+}
+
+/// The largest code of 16 bits, as two of 8: 127 * 255 + 127.
+const FINE: f32 = 32512.0
+
+/// m rows of `a` as codes. `fine`: each as two rows, 255 times the first plus the second.
+fn Quant.codes(w: Quant, a: [f32], m: u64, fine: bool) -> Codes {
+    let k = w.k
+    let g = w.g
+    let ng = k / g
+    let per: u64 = if fine { 2 } else { 1 }
+    let q = Vec.filled<u8>(m * per * k * 4, 0u8)
+    let s = Vec.filled<f32>(m * per * ng, 0.0)
+    let row = Vec.filled<u8>(k * per, 0u8)
+    for r in 0..m {
+        for c in 0..ng {
+            let x = a[r * k + c * g..r * k + (c + 1) * g]
+            let top = largest_size(x)
+            if !fine {
+                round_to(x, if top > 0.0 { 127.0 / top } else { 0.0 }, mut row[c * g..(c + 1) * g])
+                s[r * ng + c] = top / 127.0
+                continue
+            }
+            let by = if top > 0.0 { FINE / top } else { 0.0 }
+            for i in 0..g {
+                let v = x[i] * by
+                let hi = std.f32.round(v * (1.0 / 255.0))
+                let lo = std.f32.min(std.f32.max(std.f32.round(std.f32.fma(-hi, 255.0, v)), -127.0), 127.0)
+                row[c * g + i] = (hi.to_i32_sat() & 255).to_u8()
+                row[k + c * g + i] = (lo.to_i32_sat() & 255).to_u8()
+            }
+            s[2 * r * ng + c] = 255.0 * top / FINE
+            s[(2 * r + 1) * ng + c] = top / FINE
+        }
+        fourfold(row, mut q[r * per * k * 4..(r + 1) * per * k * 4])
+    }
+    Codes { q: move q, s: move s }
+}
+
+/// Four rows of codes, from row `r` on, times one panel, plus `init`, into `sum`: 16 values for each row.
+@inline(always)
+fn four_coded(c: Codes, r: u64, k: u64, g: u64, w: [u8], s: [f32], init: [f32], mut sum: [f32]) {
+    let ng = k / g
+    let steps = g / 4
+    let q: [u8] = c.q
+    let a0 = q[r * 4 * k..(r + 1) * 4 * k]
+    let t0 = c.s[r * ng..(r + 1) * ng]
+    let a1 = q[(r + 1) * 4 * k..(r + 2) * 4 * k]
+    let t1 = c.s[(r + 1) * ng..(r + 2) * ng]
+    let a2 = q[(r + 2) * 4 * k..(r + 3) * 4 * k]
+    let t2 = c.s[(r + 2) * ng..(r + 3) * ng]
+    let a3 = q[(r + 3) * 4 * k..(r + 4) * 4 * k]
+    let t3 = c.s[(r + 3) * ng..(r + 4) * ng]
+    let zero = std.simd.f32x4.splat(0.0)
+    let f00 = zero
+    let f01 = zero
+    let f02 = zero
+    let f03 = zero
+    let f10 = zero
+    let f11 = zero
+    let f12 = zero
+    let f13 = zero
+    let f20 = zero
+    let f21 = zero
+    let f22 = zero
+    let f23 = zero
+    let f30 = zero
+    let f31 = zero
+    let f32 = zero
+    let f33 = zero
+    for b in 0..ng {
+        let none = std.simd.i32x4.splat(0)
+        let d00 = none
+        let d01 = none
+        let d02 = none
+        let d03 = none
+        let d10 = none
+        let d11 = none
+        let d12 = none
+        let d13 = none
+        let d20 = none
+        let d21 = none
+        let d22 = none
+        let d23 = none
+        let d30 = none
+        let d31 = none
+        let d32 = none
+        let d33 = none
+        // Of this group: weights, and the codes of each row.
+        let wg = w[b * steps * 64..(b + 1) * steps * 64]
+        let g0 = a0[b * steps * 16..(b + 1) * steps * 16]
+        let g1 = a1[b * steps * 16..(b + 1) * steps * 16]
+        let g2 = a2[b * steps * 16..(b + 1) * steps * 16]
+        let g3 = a3[b * steps * 16..(b + 1) * steps * 16]
+        for p in 0..steps {
+            let w0 = std.simd.i8x16.load(wg, p * 64)
+            let w1 = std.simd.i8x16.load(wg, p * 64 + 16)
+            let w2 = std.simd.i8x16.load(wg, p * 64 + 32)
+            let w3 = std.simd.i8x16.load(wg, p * 64 + 48)
+            let x0 = std.simd.i8x16.load(g0, p * 16)
+            d00 = std.simd.i8x16.sdot(d00, w0, x0)
+            d01 = std.simd.i8x16.sdot(d01, w1, x0)
+            d02 = std.simd.i8x16.sdot(d02, w2, x0)
+            d03 = std.simd.i8x16.sdot(d03, w3, x0)
+            let x1 = std.simd.i8x16.load(g1, p * 16)
+            d10 = std.simd.i8x16.sdot(d10, w0, x1)
+            d11 = std.simd.i8x16.sdot(d11, w1, x1)
+            d12 = std.simd.i8x16.sdot(d12, w2, x1)
+            d13 = std.simd.i8x16.sdot(d13, w3, x1)
+            let x2 = std.simd.i8x16.load(g2, p * 16)
+            d20 = std.simd.i8x16.sdot(d20, w0, x2)
+            d21 = std.simd.i8x16.sdot(d21, w1, x2)
+            d22 = std.simd.i8x16.sdot(d22, w2, x2)
+            d23 = std.simd.i8x16.sdot(d23, w3, x2)
+            let x3 = std.simd.i8x16.load(g3, p * 16)
+            d30 = std.simd.i8x16.sdot(d30, w0, x3)
+            d31 = std.simd.i8x16.sdot(d31, w1, x3)
+            d32 = std.simd.i8x16.sdot(d32, w2, x3)
+            d33 = std.simd.i8x16.sdot(d33, w3, x3)
+        }
+        let s0 = std.simd.f32x4.load_slice(s, b * NR)
+        let s1 = std.simd.f32x4.load_slice(s, b * NR + 4)
+        let s2 = std.simd.f32x4.load_slice(s, b * NR + 8)
+        let s3 = std.simd.f32x4.load_slice(s, b * NR + 12)
+        let y0 = std.simd.f32x4.splat(t0[b])
+        f00 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d00), std.simd.f32x4.mul(s0, y0), f00)
+        f01 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d01), std.simd.f32x4.mul(s1, y0), f01)
+        f02 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d02), std.simd.f32x4.mul(s2, y0), f02)
+        f03 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d03), std.simd.f32x4.mul(s3, y0), f03)
+        let y1 = std.simd.f32x4.splat(t1[b])
+        f10 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d10), std.simd.f32x4.mul(s0, y1), f10)
+        f11 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d11), std.simd.f32x4.mul(s1, y1), f11)
+        f12 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d12), std.simd.f32x4.mul(s2, y1), f12)
+        f13 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d13), std.simd.f32x4.mul(s3, y1), f13)
+        let y2 = std.simd.f32x4.splat(t2[b])
+        f20 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d20), std.simd.f32x4.mul(s0, y2), f20)
+        f21 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d21), std.simd.f32x4.mul(s1, y2), f21)
+        f22 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d22), std.simd.f32x4.mul(s2, y2), f22)
+        f23 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d23), std.simd.f32x4.mul(s3, y2), f23)
+        let y3 = std.simd.f32x4.splat(t3[b])
+        f30 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d30), std.simd.f32x4.mul(s0, y3), f30)
+        f31 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d31), std.simd.f32x4.mul(s1, y3), f31)
+        f32 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d32), std.simd.f32x4.mul(s2, y3), f32)
+        f33 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d33), std.simd.f32x4.mul(s3, y3), f33)
+    }
+    let i0 = std.simd.f32x4.load_slice(init, 0)
+    let i1 = std.simd.f32x4.load_slice(init, 4)
+    let i2 = std.simd.f32x4.load_slice(init, 8)
+    let i3 = std.simd.f32x4.load_slice(init, 12)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f00, i0), mut sum, 0)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f01, i1), mut sum, 4)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f02, i2), mut sum, 8)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f03, i3), mut sum, 12)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f10, i0), mut sum, 16)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f11, i1), mut sum, 20)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f12, i2), mut sum, 24)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f13, i3), mut sum, 28)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f20, i0), mut sum, 32)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f21, i1), mut sum, 36)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f22, i2), mut sum, 40)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f23, i3), mut sum, 44)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f30, i0), mut sum, 48)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f31, i1), mut sum, 52)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f32, i2), mut sum, 56)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f33, i3), mut sum, 60)
+}
+
+/// The same for two rows.
+@inline(always)
+fn two_coded(c: Codes, r: u64, k: u64, g: u64, w: [u8], s: [f32], init: [f32], mut sum: [f32]) {
+    let ng = k / g
+    let steps = g / 4
+    let q: [u8] = c.q
+    let a0 = q[r * 4 * k..(r + 1) * 4 * k]
+    let t0 = c.s[r * ng..(r + 1) * ng]
+    let a1 = q[(r + 1) * 4 * k..(r + 2) * 4 * k]
+    let t1 = c.s[(r + 1) * ng..(r + 2) * ng]
+    let zero = std.simd.f32x4.splat(0.0)
+    let f00 = zero
+    let f01 = zero
+    let f02 = zero
+    let f03 = zero
+    let f10 = zero
+    let f11 = zero
+    let f12 = zero
+    let f13 = zero
+    for b in 0..ng {
+        let none = std.simd.i32x4.splat(0)
+        let d00 = none
+        let d01 = none
+        let d02 = none
+        let d03 = none
+        let d10 = none
+        let d11 = none
+        let d12 = none
+        let d13 = none
+        // Of this group: weights, and the codes of each row.
+        let wg = w[b * steps * 64..(b + 1) * steps * 64]
+        let g0 = a0[b * steps * 16..(b + 1) * steps * 16]
+        let g1 = a1[b * steps * 16..(b + 1) * steps * 16]
+        for p in 0..steps {
+            let w0 = std.simd.i8x16.load(wg, p * 64)
+            let w1 = std.simd.i8x16.load(wg, p * 64 + 16)
+            let w2 = std.simd.i8x16.load(wg, p * 64 + 32)
+            let w3 = std.simd.i8x16.load(wg, p * 64 + 48)
+            let x0 = std.simd.i8x16.load(g0, p * 16)
+            d00 = std.simd.i8x16.sdot(d00, w0, x0)
+            d01 = std.simd.i8x16.sdot(d01, w1, x0)
+            d02 = std.simd.i8x16.sdot(d02, w2, x0)
+            d03 = std.simd.i8x16.sdot(d03, w3, x0)
+            let x1 = std.simd.i8x16.load(g1, p * 16)
+            d10 = std.simd.i8x16.sdot(d10, w0, x1)
+            d11 = std.simd.i8x16.sdot(d11, w1, x1)
+            d12 = std.simd.i8x16.sdot(d12, w2, x1)
+            d13 = std.simd.i8x16.sdot(d13, w3, x1)
+        }
+        let s0 = std.simd.f32x4.load_slice(s, b * NR)
+        let s1 = std.simd.f32x4.load_slice(s, b * NR + 4)
+        let s2 = std.simd.f32x4.load_slice(s, b * NR + 8)
+        let s3 = std.simd.f32x4.load_slice(s, b * NR + 12)
+        let y0 = std.simd.f32x4.splat(t0[b])
+        f00 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d00), std.simd.f32x4.mul(s0, y0), f00)
+        f01 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d01), std.simd.f32x4.mul(s1, y0), f01)
+        f02 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d02), std.simd.f32x4.mul(s2, y0), f02)
+        f03 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d03), std.simd.f32x4.mul(s3, y0), f03)
+        let y1 = std.simd.f32x4.splat(t1[b])
+        f10 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d10), std.simd.f32x4.mul(s0, y1), f10)
+        f11 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d11), std.simd.f32x4.mul(s1, y1), f11)
+        f12 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d12), std.simd.f32x4.mul(s2, y1), f12)
+        f13 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d13), std.simd.f32x4.mul(s3, y1), f13)
+    }
+    let i0 = std.simd.f32x4.load_slice(init, 0)
+    let i1 = std.simd.f32x4.load_slice(init, 4)
+    let i2 = std.simd.f32x4.load_slice(init, 8)
+    let i3 = std.simd.f32x4.load_slice(init, 12)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f00, i0), mut sum, 0)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f01, i1), mut sum, 4)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f02, i2), mut sum, 8)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f03, i3), mut sum, 12)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f10, i0), mut sum, 16)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f11, i1), mut sum, 20)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f12, i2), mut sum, 24)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f13, i3), mut sum, 28)
+}
+
+/// The same for one row.
+@inline(always)
+fn one_coded(c: Codes, r: u64, k: u64, g: u64, w: [u8], s: [f32], init: [f32], mut sum: [f32]) {
+    let ng = k / g
+    let steps = g / 4
+    let q: [u8] = c.q
+    let a0 = q[r * 4 * k..(r + 1) * 4 * k]
+    let t0 = c.s[r * ng..(r + 1) * ng]
+    let zero = std.simd.f32x4.splat(0.0)
+    let f00 = zero
+    let f01 = zero
+    let f02 = zero
+    let f03 = zero
+    for b in 0..ng {
+        let none = std.simd.i32x4.splat(0)
+        let d00 = none
+        let d01 = none
+        let d02 = none
+        let d03 = none
+        // Of this group: weights, and the codes of each row.
+        let wg = w[b * steps * 64..(b + 1) * steps * 64]
+        let g0 = a0[b * steps * 16..(b + 1) * steps * 16]
+        for p in 0..steps {
+            let w0 = std.simd.i8x16.load(wg, p * 64)
+            let w1 = std.simd.i8x16.load(wg, p * 64 + 16)
+            let w2 = std.simd.i8x16.load(wg, p * 64 + 32)
+            let w3 = std.simd.i8x16.load(wg, p * 64 + 48)
+            let x0 = std.simd.i8x16.load(g0, p * 16)
+            d00 = std.simd.i8x16.sdot(d00, w0, x0)
+            d01 = std.simd.i8x16.sdot(d01, w1, x0)
+            d02 = std.simd.i8x16.sdot(d02, w2, x0)
+            d03 = std.simd.i8x16.sdot(d03, w3, x0)
+        }
+        let s0 = std.simd.f32x4.load_slice(s, b * NR)
+        let s1 = std.simd.f32x4.load_slice(s, b * NR + 4)
+        let s2 = std.simd.f32x4.load_slice(s, b * NR + 8)
+        let s3 = std.simd.f32x4.load_slice(s, b * NR + 12)
+        let y0 = std.simd.f32x4.splat(t0[b])
+        f00 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d00), std.simd.f32x4.mul(s0, y0), f00)
+        f01 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d01), std.simd.f32x4.mul(s1, y0), f01)
+        f02 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d02), std.simd.f32x4.mul(s2, y0), f02)
+        f03 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d03), std.simd.f32x4.mul(s3, y0), f03)
+    }
+    let i0 = std.simd.f32x4.load_slice(init, 0)
+    let i1 = std.simd.f32x4.load_slice(init, 4)
+    let i2 = std.simd.f32x4.load_slice(init, 8)
+    let i3 = std.simd.f32x4.load_slice(init, 12)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f00, i0), mut sum, 0)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f01, i1), mut sum, 4)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f02, i2), mut sum, 8)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(f03, i3), mut sum, 12)
+}
+
+/// The rows of codes times the panels from `first` to `end`. Row r and output j go to o[r * wide + j - first * NR].
+fn Quant.block(w: Quant, c: Codes, m: u64, first: u64, end: u64, bias: [f32], mut o: [f32], wide: u64) {
+    let k = w.k
+    let ng = k / w.g
+    let sum: [f32; 64] = [0.0; 64]
+    for jp in first..end {
+        let panel = w.w[jp * k * NR..(jp + 1) * k * NR]
+        let scales = w.s[jp * ng * NR..(jp + 1) * ng * NR]
+        let cols = std.num.min(NR, w.n - jp * NR)
+        let init: [f32; 16] = [0.0; 16]
+        if bias.len() > 0 { for l in 0..cols { init[l] = bias[jp * NR + l] } }
+        let i: u64 = 0
+        while i < m {
+            let rows: u64 = if m - i >= 4 { 4 } else if m - i >= 2 { 2 } else { 1 }
+            if rows == 4 { four_coded(c, i, k, w.g, panel, scales, init, mut sum) } else if rows == 2 { two_coded(c, i, k, w.g, panel, scales, init, mut sum) } else {
+                one_coded(c, i, k, w.g, panel, scales, init, mut sum)
+            }
+            for r in 0..rows {
+                let at = (i + r) * wide + (jp - first) * NR
+                for l in 0..cols { o[at + l] = sum[r * NR + l] }
+            }
+            i += rows
+        }
+    }
+}
+
+/// Rows of codes worked on together, so that they stay in the cache.
+const ROWS: u64 = 32
+
+/// m rows of `a` (k each) times the weights, plus `bias` when it is not empty: m rows of n.
+fn Quant.times(w: Quant, a: [f32], m: u64, bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = w.n
+    let k = w.k
+    let out = Vec.filled<f32>(m * n, 0.0)
+    if m * n == 0 { return out }
+    // Four times as fast as with f32, so it takes four times the work to be worth sharing.
+    if m <= 8 {
+        let c = w.codes(a, m, false)
+        w.few(c, m, bias, mut out)
+        return out
+    }
+    let rows = share(m, m * n * k / 4)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, m * n), rows * n) { i, mut part => w.here(a[i * rows * k..i * rows * k + part.len() / n * k], bias, mut part) }
+    out
+}
+
+/// All rows that fit in `out`, on this core.
+fn Quant.here(w: Quant, a: [f32], bias: [f32], mut out: [f32]) {
+    let n = w.n
+    let some = out.len() / n
+    let at: u64 = 0
+    while at < some {
+        let now = std.num.min(ROWS, some - at)
+        w.block(w.codes(a[at * w.k..(at + now) * w.k], now, false), now, 0, panels(n), bias, mut out[at * n..(at + now) * n], n)
+        at += now
+    }
+}
+
+/// The same with `a` at 16 bits.
+fn Quant.here_fine(w: Quant, a: [f32], bias: [f32], mut out: [f32]) {
+    let n = w.n
+    let some = out.len() / n
+    let at: u64 = 0
+    while at < some {
+        let now = std.num.min(ROWS / 2, some - at)
+        let two = Vec.filled<f32>(2 * now * n, 0.0)
+        w.block(w.codes(a[at * w.k..(at + now) * w.k], now, true), 2 * now, 0, panels(n), [], mut two.slice_mut(0, 2 * now * n), n)
+        together(two, n, bias, mut out[at * n..(at + now) * n])
+        at += now
+    }
+}
+
+/// Few rows: the panels are shared out.
+fn Quant.few(w: Quant, c: Codes, m: u64, bias: [f32], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = w.n
+    let all = panels(n)
+    if m * n * w.k / 4 < SMALL {
+        w.block(c, m, 0, all, bias, mut out.slice_mut(0, m * n), n)
+        return
+    }
+    let some = all / parts(m * n * w.k / 4) + 1
+    let size = m * some * NR
+    let by = Vec.filled<f32>((all + some - 1) / some * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut by.slice_mut(0, by.len()), size) { i, mut part => w.block(c, m, i * some, std.num.min((i + 1) * some, all), bias, mut part, some * NR) }
+    for i in 0..by.len() / size {
+        let j0 = i * some * NR
+        for r in 0..m { for j in j0..std.num.min(j0 + some * NR, n) { out[r * n + j] = by[i * size + r * some * NR + j - j0] } }
+    }
+}
+
+/// The same with `a` at 16 bits, for layers where 8 would cost accuracy.
+fn Quant.times_fine(w: Quant, a: [f32], m: u64, bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = w.n
+    let k = w.k
+    let out = Vec.filled<f32>(m * n, 0.0)
+    if m * n == 0 { return out }
+    if m <= 4 {
+        let two = Vec.filled<f32>(2 * m * n, 0.0)
+        w.few(w.codes(a, m, true), 2 * m, [], mut two)
+        together(two, n, bias, mut out.slice_mut(0, m * n))
+        return out
+    }
+    let rows = share(m, m * n * k / 2)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, m * n), rows * n) { i, mut part => w.here_fine(a[i * rows * k..i * rows * k + part.len() / n * k], bias, mut part) }
+    out
+}
+
+/// Each two rows of `two`, and the bias, make one of `out`.
+fn together(two: [f32], n: u64, bias: [f32], mut out: [f32]) {
+    for r in 0..out.len() / n {
+        let hi = two[2 * r * n..(2 * r + 1) * n]
+        let lo = two[(2 * r + 1) * n..(2 * r + 2) * n]
+        for j in 0..n { out[r * n + j] = hi[j] + lo[j] }
+        if bias.len() > 0 { for j in 0..n { out[r * n + j] += bias[j] } }
+    }
+}
+
+/// From this many moments on, attention is worth rounding.
+const MANY_MOMENTS: u64 = 128
+
+/// t rows of `dh` questions times the t offers that lie in `x`, each `stride` apart from `col` on: t x t.
+fn scores(q: [f32], t: u64, x: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t < MANY_MOMENTS || dh < 16 || dh % 16 != 0 { return product(q, t, Packed.rows(x, t, dh, stride, col), []) }
+    let g: u64 = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 }
+    let w = Quant.room(t, dh, g)
+    for j in 0..t { for c in 0..dh / g { w.put(j, c, x[j * stride + col + c * g..j * stride + col + (c + 1) * g]) } }
+    w.times(q, t, [])
+}
+
+/// t x t weights times the `dh` columns of `v` from `col` on.
+fn weighed(att: [f32], t: u64, v: [f32], dh: u64, stride: u64, col: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t < MANY_MOMENTS { return product(att, t, Packed.cols(v, t, dh, stride, col), []) }
+    let g: u64 = 64
+    let k = (t + g - 1) / g * g
+    let w = Quant.room(dh, k, g)
+    let x: [f32; 64] = [0.0; 64]
+    for c in 0..k / g {
+        for j in 0..dh {
+            for l in 0..g { x[l] = if c * g + l < t { v[(c * g + l) * stride + col + j] } else { 0.0 } }
+            w.put(j, c, x)
+        }
+    }
+    if k == t { return w.times(att, t, []) }
+    let more = Vec.filled<f32>(t * k, 0.0)
+    for r in 0..t { for j in 0..t { more[r * k + j] = att[r * t + j] } }
+    w.times(more, t, [])
+}

@@ -149,23 +149,9 @@ fn Tensors.get(t: Tensors, name: str) -> Tensor fails { Bad } {
         for c in 0..cols {
             if c % p.group != 0 { continue }
             // One group: its scale, then its codes.
-            let s = r * (p.row / p.group) + c / p.group
-            let scale = if p.half {
-                std.f16.from_bits((b[p.scale_at + s * 2].to_u32() | (b[p.scale_at + s * 2 + 1].to_u32() << 8)).to_u16()).to_f32()
-            } else {
-                f32_at(b, p.scale_at + s * 4)
-            }
+            let scale = p.scale(b, r, c / p.group)
             let end = std.num.min(c + p.group, cols)
-            for j in c..end {
-                let i = r * p.row + j
-                let code = if p.bits == 8 {
-                    b[p.at + i].to_i8().to_i32()
-                } else {
-                    let two = b[p.at + i / 2]
-                    (if i % 2 == 0 { two & 15 } else { two >> 4 }).to_i32() - 8
-                }
-                v[r * cols + j] = code.to_f32() * scale
-            }
+            for j in c..end { v[r * cols + j] = p.code(b, r, j).to_f32() * scale }
         }
     }
     Tensor { dims: p.dims.clone(), v: move v }
@@ -181,17 +167,58 @@ fn Tensors.vec(t: Tensors, name: str, n: u64) -> Vec<f32> fails { Bad } {
 
 /// `name`.weight and, with `bias`, `name`.bias as a layer with `k` inputs. `n` 0: any number of outputs.
 fn Tensors.linear(t: Tensors, name: str, bias: bool, n: u64, k: u64) -> Linear fails { Bad } {
-    let w = t.get("$name.weight")?
-    let rows = w.dims[0]
-    if rows == 0 || (n != 0 && n != rows) || w.cols() != k { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
+    let rows = t.rows("$name.weight", k)?
+    if n != 0 && n != rows { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
     let b: Vec<f32> = if bias { t.vec("$name.bias", rows)? } else { [] }
-    Linear.new(w.v, rows, k, move b)
+    let .Some(p) = t.places.get_view("$name.weight") else { fail short() }
+    if p.bits == 0 || p.row != k || p.group % 16 != 0 { return Linear.new(t.get("$name.weight")?.v, rows, k, move b) }
+    Linear { n: rows, k, w: .Coded { w: t.coded(p, upto(rows), k) { q => q } }, b: move b }
 }
 
-/// The same, with input `p` of the layer taken from column `from(p)` of the file.
-fn Tensors.linear_from(t: Tensors, name: str, n: u64, k: u64, from: u64 -> u64) -> Linear fails { Bad } {
+/// The rows of a tensor whose rows have k values.
+fn Tensors.rows(t: Tensors, name: str, k: u64) -> u64 fails { Bad } {
+    let .Some(p) = t.places.get_view(name) else { fail Bad { why: "model file: the tensor $name is missing" } }
+    let cols: u64 = 1
+    for i in 1..p.dims.len() { cols *= p.dims[i] }
+    if p.dims.is_empty() || p.dims[0] == 0 || cols != k { fail Bad { why: "model file: $name has an unexpected shape" } }
+    p.dims[0]
+}
+
+/// These rows of a tensor of 8 or 4 bits, as they are. Input i of the layer is column `from(i)`, of the same group.
+fn Tensors.coded(t: Tensors, p: Place, rows: Vec<u64>, k: u64, from: u64 -> u64) -> Quant {
+    let b: [u8] = t.bytes
+    let w = Quant.room(rows.len(), k, p.group)
+    for i in 0..k {
+        let q = from(i)
+        for j in 0..rows.len() { w.w[w.place(j, i)] = (p.code(b, rows[j], q) & 255).to_u8() }
+    }
+    for j in 0..rows.len() { for c in 0..k / p.group { w.s[w.scale_place(j, c)] = p.scale(b, rows[j], c) } }
+    w
+}
+
+@inline(always)
+fn Place.code(p: Place, b: [u8], r: u64, c: u64) -> i32 {
+    let i = r * p.row + c
+    if p.bits == 8 { return b[p.at + i].to_i8().to_i32() }
+    let two = b[p.at + i / 2]
+    (if i % 2 == 0 { two & 15 } else { two >> 4 }).to_i32() - 8
+}
+
+/// The scale of a group of a row.
+fn Place.scale(p: Place, b: [u8], r: u64, group: u64) -> f32 {
+    let s = r * (p.row / p.group) + group
+    if p.half { half_at(b, p.scale_at + s * 2) } else { f32_at(b, p.scale_at + s * 4) }
+}
+
+/// The same, with input `p` of the layer taken from column `from(p)` of the file. `fine`: its input is rounded to 16 bits.
+fn Tensors.linear_from(t: Tensors, name: str, n: u64, k: u64, fine: bool, from: u64 -> u64) -> Linear fails { Bad } {
+    if t.rows("$name.weight", k)? != n { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
+    let .Some(place) = t.places.get_view("$name.weight") else { fail short() }
+    if place.row == k && place.group == k && k % 16 == 0 && (place.bits == 8 || (place.bits == 4 && !fine)) {
+        let q = t.coded(place, upto(n), k, from)
+        return Linear { n, k, w: if fine { .Fine { w: move q } } else { .Coded { w: move q } }, b: t.vec("$name.bias", n)? }
+    }
     let w = t.get("$name.weight")?
-    if w.dims[0] != n || w.cols() != k { fail Bad { why: "model file: $name.weight has an unexpected shape" } }
     let v = Vec.filled<f32>(n * k, 0.0)
     for p in 0..k {
         let q = from(p)
