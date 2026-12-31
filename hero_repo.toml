@@ -1,9 +1,28 @@
 # hero_repo.toml — blood_voice
 
-name        = "blood_voice"
-display     = "Blood Voice"
-description = "Speech to text on your own computer, in a window and on the command line, written in Blood."
-status      = "construction"
-forge_org   = "blood_code"
-forge_repo  = "blood_voice"
+name              = "blood_voice"
+display           = "Blood Voice"
+description       = "Offline speech to text and text to speech on your own computer, in a window and on the command line, written in Blood."
+status            = "construction"
+forge_org         = "blood_code"
+forge_repo        = "blood_voice"
 forge_repo_branch = "development"
+services          = []
+
+[[content]]
+name         = "blood_voice_docs"
+path         = "docs"
+display      = "Blood Voice Docs"
+description  = "Documentation book collection for blood_voice."
+status       = "ok"
+content_type = "hero_collection"
+dependencies = []
+
+[[content]]
+name         = "blood_voice_manual"
+path         = "docs/blood_voice_manual"
+display      = "Blood Voice Manual"
+description  = "End-user and engineering manual for Blood Voice (hvoice and htts)."
+status       = "ok"
+content_type = "hero_doc"
+dependencies = []

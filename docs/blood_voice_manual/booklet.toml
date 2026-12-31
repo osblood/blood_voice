@@ -1,16 +1,29 @@
-title    = "Blood Voice"
-subtitle = "Speech to text on your own computer: how to use it, and how it is tested"
+title    = "Blood Voice Manual"
+subtitle = "Offline speech to text and text to speech on your own computer"
 author   = "OurWorld Engineering"
 date     = "December 2026"
 template = "clean-eu"
 formats  = ["pdf", "ebook"]
-tags     = ["blood", "speech"]
+tags     = ["blood", "speech", "voice", "tts", "asr"]
 
 [input]
 sort      = "alphabetical"
 recursive = true
 
+[images]
+default_width  = "80%"
+default_align  = "center"
+caption        = true
+caption_source = "alt"
+break_inside   = "avoid"
+
+[pagination]
+h1_page_break_before       = true
+keep_headings_with_next    = true
+avoid_break_inside_tables  = true
+avoid_break_inside_figures = true
+
 [toc]
 enabled = true
 depth   = 2
-title   = "Blood Voice"
+title   = "Contents"
