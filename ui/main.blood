@@ -25,7 +25,10 @@ pub fn main() -> u8 {
         let sdir = state_dir()
         let orders = std.sync.Channel.unbounded<Order>()
         let news = std.sync.Channel.unbounded<News>()
+        // One choice for all windows of this person.
+        let shade = command_line.Shade.of(std.os.args())
         let s = Model.new()
+        s.theme = skin(shade.dark)
         s.lang = place_of(remembered(sdir, "language"))
         s.names = remembered(sdir, "names")
         let saved = s.lang
@@ -34,7 +37,7 @@ pub fn main() -> u8 {
         scope {
             let worker = fork { work(dir, orders, news) }
             code = ui_debug.run_with_window(
-                "Blood Voice", 760.0, 620.0, ui.tokens.Theme.Dark, watch, mut s, { s, mut v => ui.App.draw(s, mut v) },
+                "Blood Voice", 760.0, 620.0, ui_debug.chrome(shade.dark), watch, mut s, { s, mut v => ui.App.draw(s, mut v) },
                 { mut s, move msg, move cmds => { ui.App.on(mut s, msg, mut cmds); cmds } },
                 { mut s, move seen =>
                     for o in move std.mem.take(mut s.orders) { let _ = orders.send(move o) }
@@ -47,13 +50,15 @@ pub fn main() -> u8 {
                         remember(sdir, "names", s.names)
                     }
                     let changed = false
+                    let was = shade.dark
+                    if shade.turn(s.theme.is_dark()) is .Some(dark) { s.theme = skin(dark); changed = true }
                     while news.try_recv() is .Ok(n) {
                         changed = true
                         s.hear(move n)
                     }
                     // Far down, so that the end of the text is in view.
                     let then: Option<ui.Input> = if std.mem.replace(mut s.fresh, false) { .Some(.Wheel { x: seen.w / 2.0, y: seen.h - 130.0, dy: 100000.0 }) } else { .None }
-                    ui_debug.Turn { changed, then, wish: ui_debug.Wish { copy: s.copy.take() } }
+                    ui_debug.Turn { changed, then, wish: ui_debug.Wish { copy: s.copy.take(), theme: if shade.dark != was { .Some(ui_debug.chrome(shade.dark)) } else { .None } } }
                 })
             orders.close()
             std.tasks.Task.join_ok(move worker)

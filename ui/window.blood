@@ -1,7 +1,7 @@
 /// The window: choose a language, speak or name a file, and read.
 namespace hvoice_ui
 
-enum Msg { Lang { nav: poraui.Navigation }, Speak, Stop, Path { text: str }, Names { text: str }, Detect, Read, Clear, Copy, Dismiss }
+enum Msg { Lang { nav: poraui.Navigation }, Speak, Stop, Path { text: str }, Names { text: str }, Detect, Read, Clear, Copy, Dismiss, Shade }
 
 @derive(Copy, Eq)
 enum Doing { Nothing, Loading, Asking, Listening, Reading }
@@ -32,7 +32,9 @@ struct Model {
     copy: Option<str> = .None
 }
 
-fn Model.new() -> Model { Model { theme: poraui.theme.Theme.skin(.Dark, .Default) } }
+fn Model.new() -> Model { Model { theme: skin(true) } }
+
+fn skin(dark: bool) -> poraui.theme.Theme { poraui.theme.Theme.skin(if dark { .Dark } else { .Light }, .Default) }
 
 fn Model.code(s: Model) -> str { engine.LANGS[s.lang].0.clone() }
 
@@ -118,6 +120,7 @@ impl ui.App<Msg> for Model {
                     poraui.text(mut v, "title", "Blood Voice", t, poraui.Text { size: 22.0, width: .Fill })
                     let (word, color) = status(s)
                     poraui.chip(mut v, "status", word, t, poraui.Chip { color })
+                    poraui.button(mut v, "shade", if t.is_dark() { "Light" } else { "Dark" }, t, poraui.Button { variant: .Ghost, size: .Sm, icon: .Some(if t.is_dark() { .Sun } else { .Moon }), icon_only: true }, .Shade)
                 }
                 let items: Vec<poraui.Item> = []
                 for (code, name) in engine.LANGS { items.push(poraui.Item { key: code.clone(), label: name.clone() }) }
@@ -199,6 +202,7 @@ impl ui.App<Msg> for Model {
             }
             .Copy => s.copy = .Some(s.all_text())
             .Dismiss => s.problem = ""
+            .Shade => s.theme = skin(!s.theme.is_dark())
         }
     }
 }
