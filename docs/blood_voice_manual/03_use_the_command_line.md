@@ -1,6 +1,6 @@
 # Command Line and Library
 
-Both `hvoice` and `htts` run cleanly in scripts, pipelines, and headless servers without a graphical window. The window is a program of its own, `hvoice_ui`.
+Both `hvoice` and `htts` run cleanly in scripts, pipelines, and headless servers without a graphical window. The window is an app of its own, `hvoice_ui`.
 
 ## Transcribing a Recording (`hvoice --file`)
 
@@ -83,7 +83,7 @@ Both `hvoice` and `htts` locate models in this order:
 
 <!-- mdbooklet:avoid-break-start -->
 
-## Using `asr` and `tts` in Blood Programs
+## Using `asr` and `tts` in Blood Apps
 
 Import `lib/asr` and `lib/tts` directly from any Blood workspace (zero external ML libraries):
 

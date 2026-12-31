@@ -24,11 +24,11 @@ hvoice --file sample_16k.wav --lang en --paragraphs
 
 ## Referee Comparison Against `tinyasr`
 
-Both programs receive the exact same audio recordings and prompts. **The same** means every word matches character for character and every timestamp agrees within 0.01 seconds.
+Both apps receive the exact same audio recordings and prompts. **The same** means every word matches character for character and every timestamp agrees within 0.01 seconds.
 
 <!-- mdbooklet:avoid-break-start -->
 
-| Suite | What both programs must agree on |
+| Suite | What both apps must agree on |
 |---|---|
 | `words` | Every word and timestamp with beam search (`--beam 4`) across 190 recordings in 10 languages |
 | `greedy` | Every word and timestamp with greedy search (`--beam 1`) |
@@ -82,7 +82,7 @@ data = [3.5, 1.4]
 
 ## Floats vs. 8-Bit Quantization
 
-Both programs run 8-bit integer matrix products by default for speed. Because integer accumulation order varies across SIMD instruction sets, tiny rounding differences occasionally flip a single word — even among tinyasr's own CPU backends (`dot`, `i8mm`, `neon`).
+Both apps run 8-bit integer matrix products by default for speed. Because integer accumulation order varies across SIMD instruction sets, tiny rounding differences occasionally flip a single word — even among tinyasr's own CPU backends (`dot`, `i8mm`, `neon`).
 
 <!-- mdbooklet:avoid-break-start -->
 

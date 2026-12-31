@@ -1,6 +1,6 @@
 # Use It from Elsewhere
 
-The service `blood_voice` does the same for other programs, and for other Heroes: it writes recordings out, speaks text, and keeps the files. Start it once with `make run` in the repository, or with `hvoice --start`. hero_proc keeps it running.
+The service `blood_voice` does the same for other apps, and for other Heroes: it writes recordings out, speaks text, and keeps the files. Start it once with `make run` in the repository, or with `hvoice --start`. hero_proc keeps it running.
 
 ## Two domains
 
@@ -9,7 +9,7 @@ The service `blood_voice` does the same for other programs, and for other Heroes
 | `voice` | the work: `transcribe`, `speak`, `detect`, live dictation with `listen_start`, `listen_push`, `listen_end`, and `job_follow`, `job_get`, `job_list`, `job_cancel`, `language_list`, `voice_list` |
 | `vfs` | the files, by the interface that all Hero services share. hero_router also shows it as a network drive |
 
-Programs call it over binary RPC. For everything else hero_router takes JSON, at `/local/blood_voice/api/<domain>/rpc`:
+Apps call it over binary RPC. For everything else hero_router takes JSON, at `/local/blood_voice/api/<domain>/rpc`:
 
 ```bash
 curl -s --unix-socket ~/hero/var/sockets/local/hero_router/rpc.sock \
@@ -35,7 +35,7 @@ A restart of the service forgets the jobs. The files stay. At most 32 jobs wait 
 
 ## Speak, and read along
 
-Another program has the microphone, and the words come back while somebody speaks:
+Another app has the microphone, and the words come back while somebody speaks:
 
 1. `listen_start` with `lang`, and `sample_rate` when it is not 16000. It gives a job.
 2. Follow that job: `GET /local/blood_voice/api/voice/events?id=<job>` on hero_router is a stream of events.

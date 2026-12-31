@@ -7,7 +7,7 @@ Blood Voice turns speech into text and text into speech directly on your own com
 
 ## Capabilities at a Glance
 
-Blood Voice has three programs, written in Blood: **`hvoice`** (the command line, and the service that others call), **`hvoice_ui`** (the window) and **`htts`** (only English text to speech).
+Blood Voice has three apps, written in Blood: **`hvoice`** (the command line, and the service that others call), **`hvoice_ui`** (the window) and **`htts`** (only English text to speech).
 
 ```mindmap
 # Blood Voice
