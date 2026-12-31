@@ -43,6 +43,44 @@ pub fn load_paragraphs(dir: str) -> asr.Paragraphs needs { std.sys.Fs } fails { 
 
 pub fn load_models(dir: str, lang: str, floats: bool = false) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } { asr.Models.parse(read_model(dir, model_of(lang))?, read_model(dir, VAD)?, floats)? }
 
+/// Sound that comes in pieces, of any sample rate, as 16 kHz.
+pub struct Pieces { same: bool, sampler: audio.MonoResampler }
+
+pub fn Pieces.new(rate: u32) -> Pieces { Pieces { same: rate.to_u64() == asr.RATE, sampler: audio.MonoResampler.new(rate, asr.RATE.to_u32()) } }
+
+/// The next piece: 16-bit little-endian. A last odd byte is left out.
+pub fn Pieces.next(mut p: Pieces, bytes: [u8]) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..bytes.len() / 2 {
+        let v = bytes[2 * i].to_i32() + bytes[2 * i + 1].to_i32() * 256
+        x.push((if v >= 32768 { v - 65536 } else { v }).to_f32() / 32768.0)
+    }
+    if p.same { return x }
+    let out: Vec<f32> = []
+    let some = Vec.filled<f32>(4096, 0.0)
+    let at: u64 = 0
+    while at < x.len() {
+        let c = p.sampler.process(x[at..std.num.min(at + 1024, x.len())], mut some)
+        for i in 0..c.written { out.push(some[i]) }
+        at += c.consumed
+        if c.consumed == 0 && c.written == 0 { break }
+    }
+    out
+}
+
+/// What was still under way, after the last piece.
+pub fn Pieces.rest(mut p: Pieces) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if p.same { return out }
+    let some = Vec.filled<f32>(4096, 0.0)
+    while true {
+        let n = p.sampler.flush(mut some)
+        if n == 0 { break }
+        for i in 0..n { out.push(some[i]) }
+    }
+    out
+}
+
 /// A WAV file as 16 kHz, one channel.
 pub fn load_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } { sound_of(std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }, path)? }
 

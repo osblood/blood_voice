@@ -72,6 +72,38 @@ pub layer VoiceApi.Live: VoiceApi needs { Desk, voice.Home, rpcbin.Caller, std.s
         start(Work { id: id()?, kind: .Speak, owner: me(), lang: "en", text: req.text.clone(), voice: voice_, temperature, seed: req.seed, name: checked_name(req.name)? }, req.wait_ms)?
     }
     fn detect(req: DetectReq) -> VoiceJob fails { rpcbin.Fault } { start(Work { id: id()?, kind: .Detect, owner: me(), source: source(req.data, req.vfs, req.path)? }, req.wait_ms)? }
+    fn listen_start(req: ListenReq) -> VoiceJob fails { rpcbin.Fault } {
+        let names = [n.trim().clone() for n in req.names if n.trim() != ""]
+        let rate = req.sample_rate ?? 16_000
+        if rate < 8000 || rate > 192_000 { fail voice.wrong("sample_rate must be from 8000 to 192000") }
+        let w = Work { id: id()?, kind: .Listen, owner: me(), lang: checked_lang(req.lang)?, names, name: checked_name(req.name)? }
+        if !Desk.listen(w, rate, voice.now_secs()) { fail voice.broken("$MOST_SPEAKERS people speak already, or too many jobs wait: ask again later") }
+        wait(w.id, w.owner, 0)?
+    }
+    fn listen_push(req: ListenPushReq) -> VoiceJob fails { rpcbin.Fault } {
+        let owner = me()
+        if Desk.get(req.id, owner) is .None { fail voice.missing("there is no job '${req.id}'") }
+        if req.data.bytes.len() > 1_000_000 { fail voice.wrong("more than 1000000 bytes in one call") }
+        match Desk.push(req.id, owner, req.at, req.data.bytes) {
+            .Yes => {}
+            .Over => fail voice.wrong("this dictation is over")
+            .Full => fail voice.broken("it comes faster than it can be written: send this part again later")
+            .Elsewhere { at } => fail voice.wrong("this part begins at ${req.at}, and there are $at bytes until now")
+        }
+        wait(req.id, owner, 0)?
+    }
+    fn listen_end(id: str) -> VoiceJob fails { rpcbin.Fault } {
+        let owner = me()
+        let .Some(j) = Desk.get(id, owner) else { fail voice.missing("there is no job '$id'") }
+        if j.kind != .Listen { fail voice.wrong("'$id' is not a dictation: job_cancel stops it") }
+        Desk.end(id, owner)
+        wait(id, owner, USUAL_WAIT_MS.to_u64())?
+    }
+    fn job_follow(id: str) -> rpcbin.Follow fails { rpcbin.Fault } {
+        let .Some(j) = Desk.get(id, me()) else { fail voice.missing("there is no job '$id'") }
+        if over(j.state) { fail voice.missing("job '$id' is over: job_get has all of it") }
+        rpcbin.Follow { topic: topic(id) }
+    }
     fn job_get(req: JobGetReq) -> VoiceJob fails { rpcbin.Fault } {
         let owner = me()
         if Desk.get(req.id, owner) is .None { fail voice.missing("there is no job '${req.id}'") }

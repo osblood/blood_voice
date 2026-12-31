@@ -1,0 +1,178 @@
+/// Who writes along while people speak. It works beside the studio and has models of its own: a long recording there does
+/// not hold up somebody who speaks.
+namespace voice.voice
+
+/// So many people at a time.
+pub const MOST_SPEAKERS: u64 = 8
+/// Without a push for this long, the speaker is gone.
+priv const GONE_NS: u64 = 60_000_000_000
+/// One dictation is no longer than this (s).
+priv const LONGEST: f64 = 14_400.0
+/// Sound that waits, in bytes: who sends faster than it can be written must wait.
+priv const MOST_WAITING: u64 = 32_000_000
+
+/// What a speaker sent, and nobody heard yet.
+priv struct Inbox { priv work: Work, priv rate: u32, priv parts: Vec<u8>, priv got: u64, priv ended: bool, priv last: u64, priv fresh: bool }
+
+pub struct Inboxes { priv all: Map<str, Inbox> }
+
+pub fn Inboxes.new() -> Inboxes { Inboxes { all: Map.new() } }
+
+pub fn Inboxes.open(mut b: Inboxes, w: Work, rate: u32, now: u64) { let _ = b.all.insert(w.id.clone(), Inbox { work: w.clone(), rate, parts: [], got: 0, ended: false, last: now, fresh: true }) }
+
+@derive(Copy)
+pub enum Taken { Yes, Over, Full, Elsewhere { at: u64 } }
+
+pub fn Inboxes.push(mut b: Inboxes, id: str, owner: str, at: u64, data: Vec<u8>, now: u64) -> Taken {
+    let .Some(x) = b.all.remove(id) else { return .Over }
+    let r: Taken = if x.work.owner != owner || x.ended { .Over }
+        else if at < x.got && at + data.len() <= x.got { .Yes }
+        else if at != x.got { .Elsewhere { at: x.got } }
+        else if x.parts.len() + data.len() > MOST_WAITING { .Full }
+        else {
+            x.parts.append_copy(data)
+            x.got += data.len()
+            .Yes
+        }
+    if x.work.owner == owner { x.last = now }
+    let _ = b.all.insert(id.clone(), move x)
+    r
+}
+
+pub fn Inboxes.end(mut b: Inboxes, id: str, owner: str) {
+    let .Some(x) = b.all.remove(id) else { return }
+    if x.work.owner == owner { x.ended = true }
+    let _ = b.all.insert(id.clone(), move x)
+}
+
+/// Those who have just begun.
+priv fn Inboxes.begun(mut b: Inboxes) -> Vec<(Work, u32)> {
+    let out: Vec<(Work, u32)> = []
+    let ids: Vec<str> = []
+    for (id, x) in b.all.entries() { if x.fresh { ids.push(id.clone()) } }
+    for id in ids {
+        let .Some(x) = b.all.remove(id) else { continue }
+        x.fresh = false
+        out.push((x.work.clone(), x.rate))
+        let _ = b.all.insert(id.clone(), move x)
+    }
+    out
+}
+
+/// The sound since the last time, whole samples only, and whether it is the last. Then the box is gone.
+pub fn Inboxes.take(mut b: Inboxes, id: str, now: u64) -> (Vec<u8>, bool) {
+    let .Some(x) = b.all.remove(id) else { return ([], true) }
+    let sound = std.mem.replace(mut x.parts, [])
+    let last = x.ended || now > x.last + GONE_NS
+    if !last {
+        if sound.len() % 2 == 1 { if (try sound.pop()).ok() is .Some(half) { x.parts.push(half) } }
+        let _ = b.all.insert(id.clone(), move x)
+    }
+    (sound, last)
+}
+
+/// Somebody who speaks.
+priv struct Speaker { priv work: Work, priv job: VoiceJob, priv pieces: engine.Pieces, priv t: asr.Transcription, priv words: Vec<asr.Word>, priv model: str, priv heard: u64, priv busy: u64, priv look_at: u64 }
+
+priv struct Ears { priv models: Map<str, asr.Models>, priv par: Option<asr.Paragraphs> }
+
+/// Until `bell` closes. It rings when there is something new.
+pub fn hear(jobs: std.sync.Mutex<Jobs>, boxes: std.sync.Mutex<Inboxes>, bell: std.sync.Channel<u8>) needs { voice.Home, rpcbin.Live, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let ears = Ears { models: Map.new(), par: .None }
+    let here: Vec<Speaker> = []
+    while true {
+        match bell.recv_timeout(if here.len() > 0 { 1_000_000_000 } else { IDLE_NS }) {
+            .Ok(_) => while bell.try_recv() is .Ok(_) {}
+            .Err(e) => { if e is .Closed { return }; if here.len() == 0 { ears = Ears { models: Map.new(), par: .None } } }
+        }
+        let begun = boxes.with { mut b => b.begun() }
+        for (w, rate) in begun {
+            match try begin(mut ears, w, rate, jobs) {
+                .Ok(s) => here.push(move s)
+                .Err(e) => {
+                    let _ = boxes.with { mut b => b.take(w.id, std.u64.MAX) }
+                    let _ = say(jobs, VoiceJob { state: .Failed, error: .Some(e.why.clone()), ..first(w, jobs) })
+                }
+            }
+        }
+        let still: Vec<Speaker> = []
+        for s in move here { if turn(ears, mut s, jobs, boxes) { still.push(move s) } }
+        here = move still
+    }
+}
+
+priv fn first(w: Work, jobs: std.sync.Mutex<Jobs>) -> VoiceJob { let j = jobs.with { mut j => j.get_any(w.id) }; j ?? VoiceJob { id: w.id.clone(), kind: .Listen, state: .Running, created: rpcbin.Time { secs: 0 } } }
+
+priv fn begin(mut ears: Ears, w: Work, rate: u32, jobs: std.sync.Mutex<Jobs>) -> Speaker needs { voice.Home, rpcbin.Live, std.sys.Fs } fails { asr.Bad } {
+    let dir = voice.Home.facts().models
+    if ears.par is .None { ears.par = .Some(engine.load_paragraphs(dir)?) }
+    let model = engine.model_of(w.lang)
+    if !ears.models.contains(model) { let _ = ears.models.insert(model.clone(), engine.load_models(dir, w.lang)?) }
+    let .Some(m) = ears.models.get_view(model) else { fail asr.Bad { why: "the model is gone" } }
+    let t = asr.Transcription.new(m, w.lang)?
+    t.live(m)
+    t.expect(m, w.names)
+    let job = first(w, jobs)
+    job.state = .Running
+    let _ = say(jobs, job)
+    Speaker { work: w.clone(), job, pieces: engine.Pieces.new(rate), t: move t, words: [], model, heard: 0, busy: 0, look_at: 0 }
+}
+
+/// What this speaker said since the last time. False: this was the last of it.
+priv fn turn(ears: Ears, mut s: Speaker, jobs: std.sync.Mutex<Jobs>, boxes: std.sync.Mutex<Inboxes>) -> bool needs { voice.Home, rpcbin.Live, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let .Some(m) = ears.models.get_view(s.model) else { return false }
+    let .Some(p) = ears.par else { return false }
+    let now = std.sys.Clock.now()
+    let (bytes, last) = boxes.with { mut b => b.take(s.work.id, now) }
+    if bytes.len() == 0 && !last { return go_on(mut s, jobs, boxes) }
+    let start = std.perf.now_ns()
+    let x = s.pieces.next(bytes)
+    s.heard += x.len()
+    s.t.push(x)
+    s.job.seconds = s.heard.to_f64() / asr.RATE.to_f64()
+    let end = last || s.job.seconds > LONGEST
+    if end {
+        s.t.push(s.pieces.rest())
+        s.t.finish()
+    }
+    let before = s.words.len()
+    while s.t.next(m) is .Some(ws) { for w in ws { s.words.push(w.clone()) } }
+    let changed = s.words.len() > before
+    if changed { put_lines(mut s.job, engine.in_lines(p, s.words, s.job.lang)) }
+    if end {
+        s.job.soon = ""
+        s.job.state = .Done
+        s.job.took_ms = (s.busy + engine.since(start)) / 1_000_000
+        if s.job.text != "" && !cancelled(jobs, s.work.id) {
+            keep(mut s.job, s.work, "texts", "txt", std.bytes.of_str("${s.job.text}\n")) catch { drive.Trouble { text, .. } => {
+                s.job.state = .Failed
+                s.job.error = .Some(text.clone())
+            } }
+        }
+        let _ = say(jobs, s.job)
+        let _ = boxes.with { mut b => b.take(s.work.id, std.u64.MAX) }
+        return false
+    }
+    // Looking at what is being said takes no more than a third of the time.
+    let soon = if changed { "" } else { s.job.soon.clone() }
+    if start >= s.look_at {
+        soon = s.t.preview(m)
+        s.look_at = std.perf.now_ns() + std.num.max(300_000_000, 2 * engine.since(start))
+    }
+    let tell = changed || soon != s.job.soon
+    s.job.soon = move soon
+    s.busy += engine.since(start)
+    if tell { let _ = say(jobs, s.job) }
+    go_on(mut s, jobs, boxes)
+}
+
+priv fn cancelled(jobs: std.sync.Mutex<Jobs>, id: str) -> bool { jobs.with { mut j => j.is_cancelled(id) } }
+
+/// Whether nobody cancelled it.
+priv fn go_on(mut s: Speaker, jobs: std.sync.Mutex<Jobs>, boxes: std.sync.Mutex<Inboxes>) -> bool needs { rpcbin.Live } {
+    if !cancelled(jobs, s.work.id) { return true }
+    let _ = boxes.with { mut b => b.take(s.work.id, std.u64.MAX) }
+    s.job.state = .Cancelled
+    let _ = say(jobs, s.job)
+    false
+}

@@ -1,6 +1,6 @@
 # blood_voice.voice: a job, and what it made
 
-JobKind = "transcribe" | "speak" | "detect"
+JobKind = "transcribe" | "speak" | "detect" | "listen"
 
 JobState = "queued" | "running" | "done" | "failed" | "cancelled"
 
@@ -11,21 +11,32 @@ VoiceLine = {
   end:   f64
 }
 
-# One piece of work. They are done one after another, and are forgotten when the service stops; the files stay
+# One piece of work. They are done one after another, but `listen` at once. Forgotten when the service stops; the files stay
 VoiceJob = {
   id:       str @nonblank
   kind:     JobKind
   state:    JobState
   lang:     str                # that it writes or speaks in; detect: the one it found, ""=none
   sure?:    f32                # 0 to 1, how sure it is of `lang`; ?=it did not look for the language
-  text:     str                # transcribe: what was said so far, an empty line between paragraphs; speak: the text
+  text:     str                # transcribe, listen: what was said so far, an empty line between paragraphs; speak: the text
   lines:    [VoiceLine]        # transcribe: the same with times
+  soon:     str                # listen: what is being said now, may still change
   seconds:  f64                # length of the sound
   took_ms:  u64                # time the work took
   vfs?:     str                # file system of `path`, in the domain vfs
   path?:    str                # the file it made: speech/*.wav or texts/*.txt
   error?:   str                # why it failed
   created:  otime
+}
+
+# Event of job_follow: what is new since the one before
+VoiceNews = {
+  id:      str @nonblank
+  state:   JobState
+  from:    u32                 # drop your lines from this one on, and put `lines` there
+  lines:   [VoiceLine]
+  soon:    str                 # what is being said now, may still change
+  seconds: f64                 # sound that was heard
 }
 
 VoiceLanguage = {

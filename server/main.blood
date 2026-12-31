@@ -22,20 +22,25 @@ priv const OWN: str = "
 priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.About { name: NAME, version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
 
 /// What runs for each call.
-priv layer App(methods: Vec<rpcbin.Method>, router: rpcbin.Peer, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>): rpcbin.Handler needs { Home, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+priv layer App(methods: Vec<rpcbin.Method>, router: rpcbin.Peer, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<voice.voice.Inboxes>, bell: std.sync.Channel<u8>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>): rpcbin.Handler needs { Home, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(router, who, methods[index].full)?
-        provide { rpcbin.Caller.Is(who), voice.voice.Desk.Of(jobs, orders), drive.Desks.Of(desk, change) } {
+        provide { rpcbin.Caller.Is(who), voice.voice.Desk.Of(jobs, orders, boxes, bell), drive.Desks.Of(desk, change) } {
             provide { voice.voice.VoiceApi.Live, voice.vfs.VfsApi.Live } { rpc_dispatch(index, who, params)? }
         }
     }
-    fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } { rpcbin.no_stream()? }
+    fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } {
+        may_call(router, who, methods[index].full)?
+        provide { rpcbin.Caller.Is(who), voice.voice.Desk.Of(jobs, orders, boxes, bell), drive.Desks.Of(desk, change) } {
+            provide { voice.voice.VoiceApi.Live, voice.vfs.VfsApi.Live } { rpc_follow(index, who, query)? }
+        }
+    }
     /// The files are always there for a call, also when many wait for their job.
     fn may_wait(index: u64) -> bool { waits(methods[index].full) }
 }
 
 fn waits(full: str) -> bool {
-    for m in ["/transcribe", "/speak", "/detect", "/job_get"] { if full.ends_with(m) { return true } }
+    for m in ["/transcribe", "/speak", "/detect", "/job_get", "/listen_end"] { if full.ends_with(m) { return true } }
     false
 }
 
@@ -53,22 +58,20 @@ priv fn may_call(router: rpcbin.Peer, who: rpcbin.SessionInfo, full: str) needs 
     who.require_admin()?
 }
 
-priv fn listen(server: rpcbin.Server, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>) -> u8
+priv fn listen(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<voice.voice.Inboxes>, bell: std.sync.Channel<u8>) -> u8
     needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
-    let bus = rpcbin.Bus.new()
-    defer rpcbin.Bus.close(move bus)
     let desk = std.sync.Mutex.new(drive.Desk.new())
     defer { let _ = std.sync.Mutex.into_inner(move desk) }
     let change: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     defer { let _ = std.sync.Mutex.into_inner(move change) }
-    serve_with(server, bus, watch, jobs, orders, desk, change)
+    serve_with(server, bus, watch, jobs, orders, boxes, bell, desk, change)
 }
 
-priv fn serve_with(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>) -> u8
+priv fn serve_with(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<voice.voice.Inboxes>, bell: std.sync.Channel<u8>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>) -> u8
     needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
-    provide { App(server.methods, server.router, jobs, orders, desk, change) } { rpcbin.serve_until_told(server, bus, watch) }
+    provide { App(server.methods, server.router, jobs, orders, boxes, bell, desk, change) } { rpcbin.serve_until_told(server, bus, watch) }
 }
 
 /// The server, with the one who does the jobs.
@@ -77,19 +80,41 @@ priv fn run(server: rpcbin.Server) -> u8
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
+    let bus = rpcbin.Bus.new()
     let jobs = std.sync.Mutex.new(voice.voice.Jobs.new())
     let orders = std.sync.Channel.unbounded<str>()
-    let code: u8 = scope {
-        let studio = fork { voice.voice.work(jobs, orders) }
-        let code = listen(server, watch, jobs, orders)
-        orders.close()
-        std.tasks.Task.cancel(move studio)
-        code
-    }
+    let boxes = std.sync.Mutex.new(voice.voice.Inboxes.new())
+    let bell = std.sync.Channel.unbounded<u8>()
+    let code = with_workers(server, bus, watch, jobs, orders, boxes, bell)
     let _ = std.sync.Mutex.into_inner(move jobs)
+    let _ = std.sync.Mutex.into_inner(move boxes)
     std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move bell)
+    rpcbin.Bus.close(move bus)
     std.sys.Signals.close(move watch) ?? ()
     code
+}
+
+/// `provide` and `scope` are in two functions: together they do not build.
+priv fn with_workers(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<voice.voice.Inboxes>, bell: std.sync.Channel<u8>) -> u8
+    needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    provide { rpcbin.Live.On(bus.state, bus.due) } { work_beside(server, bus, watch, jobs, orders, boxes, bell) }
+}
+
+priv fn work_beside(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<voice.voice.Inboxes>, bell: std.sync.Channel<u8>) -> u8
+    needs { Home, rpcbin.Live, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    scope {
+        let studio = fork { voice.voice.work(jobs, orders) }
+        let ear = fork { voice.voice.hear(jobs, boxes, bell) }
+        let code = listen(server, bus, watch, jobs, orders, boxes, bell)
+        orders.close()
+        bell.close()
+        std.tasks.Task.cancel(move studio)
+        std.tasks.Task.cancel(move ear)
+        code
+    }
 }
 
 /// `--server`: serves until it is told to stop.

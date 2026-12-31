@@ -42,6 +42,38 @@ purposes = [
 ]
 
 [[method]]
+name    = "listen_start"
+summary = "Write while somebody speaks"
+purposes = [
+  "write along while I speak",
+  "start live dictation in Dutch",
+]
+
+[[method]]
+name    = "listen_push"
+summary = "The next piece of sound of somebody who speaks"
+purposes = [
+  "send the next piece of microphone sound",
+  "add sound to my dictation",
+]
+
+[[method]]
+name    = "listen_end"
+summary = "Ends a dictation and gives its text"
+purposes = [
+  "I am done speaking, give me the text",
+  "end my dictation",
+]
+
+[[method]]
+name    = "job_follow"
+summary = "Each change of a job as it happens"
+purposes = [
+  "show the words as they are written",
+  "follow my dictation live",
+]
+
+[[method]]
 name    = "job_get"
 summary = "How far a job is, and what it made"
 purposes = [

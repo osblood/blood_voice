@@ -97,3 +97,48 @@ test "only what waits for a job may keep the workers" {
     for m in ["blood_voice/voice/transcribe", "blood_voice/voice/speak", "blood_voice/voice/job_get"] { assert waits(m) }
     for m in ["blood_voice/vfs/file_read", "blood_voice/voice/job_list"] { assert !waits(m) }
 }
+
+fn dictation() -> voice.voice.Work { voice.voice.Work { id: "d", kind: .Listen, owner: "a", lang: "nl" } }
+
+test "sound that is sent again is left out, and a gap is refused" {
+    let b = voice.voice.Inboxes.new()
+    b.open(dictation(), 16_000, 0)
+    assert b.push("d", "a", 0, [1, 2, 3], 1) is .Yes
+    // The answer was lost, and the caller sends it again.
+    assert b.push("d", "a", 0, [1, 2, 3], 2) is .Yes
+    assert b.push("d", "a", 5, [9], 3) is .Elsewhere { at: 3 }
+    assert b.push("d", "b", 3, [9], 4) is .Over
+    // Half a sample waits for its other half.
+    let (some, last) = b.take("d", 5)
+    assert some == [1, 2] && !last
+    assert b.push("d", "a", 3, [4], 6) is .Yes
+    b.end("d", "b")
+    let (more, still) = b.take("d", 7)
+    assert more == [3, 4] && !still
+    b.end("d", "a")
+    let (_, over) = b.take("d", 8)
+    assert over
+    assert b.push("d", "a", 4, [5], 9) is .Over
+}
+
+test "a speaker who is gone ends by itself, and one who sends too fast must wait" {
+    let b = voice.voice.Inboxes.new()
+    b.open(dictation(), 16_000, 0)
+    let (_, early) = b.take("d", 59_000_000_000)
+    let (_, late) = b.take("d", 61_000_000_000)
+    assert !early && late
+    b.open(dictation(), 16_000, 0)
+    let much = Vec.filled<u8>(1_000_000, 0)
+    for i in 0..32 { assert b.push("d", "a", i * 1_000_000, much, 1) is .Yes }
+    assert b.push("d", "a", 32_000_000, much, 1) is .Full
+}
+
+fn line(s: str) -> voice.voice.VoiceLine { voice.voice.VoiceLine { text: s.clone(), start: 0.0, end: s.len().to_f64() } }
+
+test "the news has only the lines that are new" {
+    let a = voice.voice.VoiceJob { id: "d", kind: .Listen, state: .Running, lines: [line("one"), line("two")], created: rpcbin.Time { secs: 0 } }
+    let b = voice.voice.VoiceJob { lines: [line("one"), line("two and more"), line("three")], soon: "fo", ..a.clone() }
+    let n = voice.voice.news(.Some(a), b)
+    assert n.r#from == 1 && n.lines.len() == 2 && n.lines[0].text == "two and more" && n.soon == "fo"
+    assert voice.voice.news(.None, b).lines.len() == 3
+}

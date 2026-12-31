@@ -62,6 +62,9 @@ pub fn Jobs.get(j: Jobs, id: str, owner: str) -> Option<VoiceJob> {
     if j.all[i].owner == owner { .Some(j.all[i].job.clone()) } else { .None }
 }
 
+/// For who does the work: whoever asked for it.
+pub fn Jobs.get_any(j: Jobs, id: str) -> Option<VoiceJob> { if j.at(id) is .Some(i) { .Some(j.all[i].job.clone()) } else { .None } }
+
 /// Whether it is over. One that is not there is.
 pub fn Jobs.is_over(j: Jobs, id: str) -> bool { if j.at(id) is .Some(i) { over(j.all[i].job.state) } else { true } }
 
@@ -96,12 +99,22 @@ pub fn Jobs.begin(mut j: Jobs, id: str) -> Option<Work> {
     j.all[i].work.take()
 }
 
+/// How many people speak now.
+pub fn Jobs.listening(j: Jobs) -> u64 {
+    let n: u64 = 0
+    for k in j.all { if k.job.kind == .Listen && !over(k.job.state) { n += 1 } }
+    n
+}
+
 /// What there is now. False: stop, somebody cancelled it.
 pub fn Jobs.tell(mut j: Jobs, job: VoiceJob) -> bool {
     let .Some(i) = j.at(job.id) else { return false }
     if over(job.state) && j.all[i].cancel { j.all[i].job = VoiceJob { state: .Cancelled, error: .None, ..job.clone() } } else { j.all[i].job = job.clone() }
     !j.all[i].cancel
 }
+
+/// Whether somebody wants it to stop.
+pub fn Jobs.is_cancelled(j: Jobs, id: str) -> bool { if j.at(id) is .Some(i) { j.all[i].cancel } else { true } }
 
 /// What the methods do with them.
 pub shareable service Desk {
@@ -110,9 +123,13 @@ pub shareable service Desk {
     fn is_over(id: str) -> bool
     fn list(owner: str) -> Vec<VoiceJob>
     fn cancel(id: str, owner: str) -> Option<VoiceJob>
+    /// Somebody begins to speak. False: too many do already.
+    fn listen(w: Work, rate: u32, created: i64) -> bool
+    fn push(id: str, owner: str, at: u64, data: Vec<u8>) -> Taken
+    fn end(id: str, owner: str)
 }
 
-pub layer Desk.Of(jobs: std.sync.Mutex<Jobs>, orders: std.sync.Channel<str>): Desk {
+pub layer Desk.Of(jobs: std.sync.Mutex<Jobs>, orders: std.sync.Channel<str>, boxes: std.sync.Mutex<Inboxes>, bell: std.sync.Channel<u8>): Desk needs { std.sys.Clock } {
     fn add(w: Work, created: i64) -> bool {
         let id = w.id.clone()
         if !(jobs.with { mut j => j.add(w.clone(), created) }) { return false }
@@ -121,5 +138,25 @@ pub layer Desk.Of(jobs: std.sync.Mutex<Jobs>, orders: std.sync.Channel<str>): De
     fn get(id: str, owner: str) -> Option<VoiceJob> { jobs.with { mut j => j.get(id, owner) } }
     fn is_over(id: str) -> bool { jobs.with { mut j => j.is_over(id) } }
     fn list(owner: str) -> Vec<VoiceJob> { jobs.with { mut j => j.list(owner) } }
-    fn cancel(id: str, owner: str) -> Option<VoiceJob> { jobs.with { mut j => j.cancel(id, owner) } }
+    fn cancel(id: str, owner: str) -> Option<VoiceJob> {
+        let r = jobs.with { mut j => j.cancel(id, owner) }
+        let _ = bell.send(0)
+        r
+    }
+    fn listen(w: Work, rate: u32, created: i64) -> bool {
+        if !(jobs.with { mut j => if j.listening() >= MOST_SPEAKERS || !j.add(w.clone(), created) { false } else { let _ = j.begin(w.id); true } }) { return false }
+        let now = std.sys.Clock.now()
+        boxes.with { mut b => b.open(w, rate, now) }
+        bell.send(0) is .Ok(_)
+    }
+    fn push(id: str, owner: str, at: u64, data: Vec<u8>) -> Taken {
+        let now = std.sys.Clock.now()
+        let r = boxes.with { mut b => b.push(id, owner, at, data, now) }
+        let _ = bell.send(0)
+        r
+    }
+    fn end(id: str, owner: str) {
+        boxes.with { mut b => b.end(id, owner) }
+        let _ = bell.send(0)
+    }
 }

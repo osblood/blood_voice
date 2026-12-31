@@ -8,12 +8,12 @@ Nothing leaves the machine. In a window, on the command line, and as a service t
 - **Fixed language:** it writes in the language that you choose. Finding it out is an option.
 - **Paragraphs**, by itself.
 - **Speech** from English text, as a WAV file.
-- **Remote:** other programs and other Heroes call it, and reach the recordings, texts and speech as files.
+- **Remote:** other programs and other Heroes call it, also while somebody speaks, and reach the recordings, texts and speech as files.
 - **Names:** give it a list of names and rare words, and it spells them right more often.
 
 The manual: [what it is](docs/blood_voice_manual/01_what_it_is.md), [the window](docs/blood_voice_manual/02_use_the_window.md),
 [the command line](docs/blood_voice_manual/03_use_the_command_line.md),
-[from elsewhere](docs/blood_voice_manual/06_use_it_from_elsewhere.md), [how it is tested](docs/blood_voice_manual/04_how_it_is_tested.md),
+[from elsewhere](docs/blood_voice_manual/06_use_it_from_elsewhere.md), [its contract, drawn](docs/blood_voice_manual/07_contract.md), [how it is tested](docs/blood_voice_manual/04_how_it_is_tested.md),
 [results](docs/blood_voice_manual/05_results.md).
 
 It is a port of [tinyasr](https://github.com/dkaraush/tinyasr) (Rust) to Blood. The models are those of tinyasr.
@@ -113,7 +113,6 @@ make compare    # against tinyasr, on real voices. Once before: make compare-set
 
 ## Not here yet
 
-- live dictation from elsewhere: the service takes whole recordings; only the window writes while you speak
 - speech in other languages than English, and sound files other than WAV
 - the microphone on Linux: it compiles, and was not tried on a real one since it is all in Blood
 - languages without spaces (Chinese, Khmer), and models with an LSTM

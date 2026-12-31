@@ -8,6 +8,13 @@ service Voice {
   speak(req: SpeakReq) -> VoiceJob
   detect(req: DetectReq) -> VoiceJob           # which language is spoken
 
+  # Write while somebody speaks. It ends by itself after 60 s without a push
+  listen_start(req: ListenReq) -> VoiceJob
+  listen_push(req: ListenPushReq) -> VoiceJob  # does not wait: with what was written until now; -32602 when `at` is not right
+  listen_end(id: str) -> VoiceJob              # writes the rest, waits up to 20 s for it
+
+  # Every change of a job as VoiceNews, and at the end the whole VoiceJob. After a gap: job_get. -32002 when it is over already
+  job_follow(id: str) @sse(emits = ["VoiceNews", "VoiceJob"], filter = "id", done = "VoiceJob")
   job_get(req: JobGetReq) -> VoiceJob
     @readonly                                  # -32002 if missing
   job_list() -> [VoiceJob]

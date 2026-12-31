@@ -32,3 +32,17 @@ JobGetReq = {
   id:       str @nonblank
   wait_ms?: u32                # wait while it is not done, max 30000; ?=0
 }
+
+# Somebody who speaks now. The sound is 16-bit little-endian PCM, one channel, without a header
+ListenReq = {
+  lang:         str @nonblank  # language that is spoken, of language_list
+  names:        [str]          # names to expect
+  name?:        str            # of the text file, without .txt; ?=date and time
+  sample_rate?: u32            # 8000 to 192000; ?=16000
+}
+
+ListenPushReq = {
+  id:   str @nonblank          # job of listen_start
+  at:   u64                    # bytes sent before this part; a part that was sent already is left out
+  data: obin                   # best 0.1 to 0.5 s; max 1000000 bytes
+}
