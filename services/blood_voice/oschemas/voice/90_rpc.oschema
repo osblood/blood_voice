@@ -1,0 +1,21 @@
+# blood_voice.voice: the methods
+
+service Voice {
+  version:     "0.1.0"
+  description: "Speech to text and text to speech, on this machine"
+
+  transcribe(req: TranscribeReq) -> VoiceJob   # -32602 for a wrong language or no sound
+  speak(req: SpeakReq) -> VoiceJob
+  detect(req: DetectReq) -> VoiceJob           # which language is spoken
+
+  job_get(req: JobGetReq) -> VoiceJob
+    @readonly                                  # -32002 if missing
+  job_list() -> [VoiceJob]
+    @readonly                                  # newest first, without `lines`; only the caller's own
+  job_cancel(id: str) -> VoiceJob              # keeps what was written so far
+
+  language_list() -> [VoiceLanguage]
+    @readonly
+  voice_list() -> [str]
+    @readonly                                  # []=the model that speaks is not here
+}

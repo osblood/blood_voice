@@ -1,0 +1,17 @@
+O:
+format      = "hero.service/1"
+name        = "blood_voice"
+title       = "Blood Voice"
+line        = "Speech to text and text to speech, on this machine"
+description = "Writes what is said in a recording, in English, Dutch and nine other languages, and speaks English text. The recordings, texts and speech are files that others reach through the domain vfs. Nothing leaves the machine."
+status      = "construction"
+tags        = ["voice", "speech", "audio"]
+
+[[programs]]
+name = "hvoice"
+kind = "daemon"
+dir  = "server"
+line = "The server (--server) and the command line."
+
+[run]
+args = ["--server"]

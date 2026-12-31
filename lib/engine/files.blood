@@ -1,8 +1,8 @@
 /// The models and the sound, from files.
-namespace hvoice
+namespace engine
 
 /// The model for a language. Each has several.
-fn model_of(lang: str) -> str {
+pub fn model_of(lang: str) -> str {
     match lang {
         "nl" | "sv" | "da" | "no-Bokmål" | "no-Nynorsk" | "is" | "af" => "nl-sv-no-da-is-af.tzf.gz"
         _ => "en-es-it-pt.tzf.gz"
@@ -11,10 +11,7 @@ fn model_of(lang: str) -> str {
 
 const VAD: str = "silero_vad.onnx.gz"
 
-const PACKAGED_VOICE_DIR: str = "/opt/hero-blood/share/voice"
-
-/// Writable state directory for `language` and `names`.
-fn state_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/hero/var/voice" }
+pub const PACKAGED_VOICE_DIR: str = "/opt/hero-blood/share/voice"
 
 /// Resolve STT models directory across `HERO_VOICE_MODELS_DIR`, `~/hero/var/voice`,
 /// and packaged `/opt/hero-blood/share/voice`.
@@ -32,40 +29,25 @@ pub fn resolve_models_dir_with(home: str, ov: str) -> str needs { std.sys.Fs } {
 }
 
 /// Where `make models` or packaged bundles put the models.
-fn models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     resolve_models_dir_with(std.sys.Env.var("HOME") ?? ".", std.sys.Env.var("HERO_VOICE_MODELS_DIR") ?? "")
 }
 
-/// What the window remembers for the next time: `language` and `names`.
-fn remember(dir: str, what: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
-    std.sys.Fs.write_atomic("$dir/$what", std.bytes.of_str(text)) catch { e => std.sys.Stdio.eprintln("cannot remember the $what: ${e.kind}") }
-}
-
-/// Empty when there is none yet.
-fn remembered(dir: str, what: str) -> str needs { std.sys.Fs } {
-    let .Some(b) = (try std.sys.Fs.read("$dir/$what")).ok() else { return "" }
-    (try std.text.from_utf8_slice(b)).ok() ?? ""
-}
-
-/// The place of a language in `LANGS`: the first, when it is not there.
-fn place_of(lang: str) -> u64 {
-    for i in 0..LANGS.len() { if LANGS[i].0 == lang { return i } }
-    0
-}
-
-fn read_model(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { asr.Bad } {
+pub fn read_model(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { asr.Bad } {
     std.sys.Fs.read("$dir/$name") catch { _ => fail asr.Bad { why: "No $name in $dir. Run `make models` in blood_voice." } }
 }
 
-fn load_detector(dir: str, floats: bool = false) -> asr.Detector needs { std.sys.Fs } fails { asr.Bad } { asr.Detector.parse(read_model(dir, "tinylid.bin.gz")?, read_model(dir, VAD)?, floats)? }
+pub fn load_detector(dir: str, floats: bool = false) -> asr.Detector needs { std.sys.Fs } fails { asr.Bad } { asr.Detector.parse(read_model(dir, "tinylid.bin.gz")?, read_model(dir, VAD)?, floats)? }
 
-fn load_paragraphs(dir: str) -> asr.Paragraphs needs { std.sys.Fs } fails { asr.Bad } { asr.Paragraphs.parse(read_model(dir, "tinypar.tpar.gz")?)? }
+pub fn load_paragraphs(dir: str) -> asr.Paragraphs needs { std.sys.Fs } fails { asr.Bad } { asr.Paragraphs.parse(read_model(dir, "tinypar.tpar.gz")?)? }
 
-fn load_models(dir: str, lang: str, floats: bool = false) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } { asr.Models.parse(read_model(dir, model_of(lang))?, read_model(dir, VAD)?, floats)? }
+pub fn load_models(dir: str, lang: str, floats: bool = false) -> asr.Models needs { std.sys.Fs } fails { asr.Bad } { asr.Models.parse(read_model(dir, model_of(lang))?, read_model(dir, VAD)?, floats)? }
 
 /// A WAV file as 16 kHz, one channel.
-fn load_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } {
-    let bytes = std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }
+pub fn load_sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } { sound_of(std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }, path)? }
+
+/// The same, of the bytes of a WAV file. `path`: what an error calls it.
+pub fn sound_of(bytes: Vec<u8>, path: str) -> Vec<f32> fails { asr.Bad } {
     let clip = audio.decode_wav_mono(bytes) catch { _ => fail asr.Bad { why: "$path is not a WAV file that can be read" } }
     if clip.sample_rate.to_u64() == asr.RATE { return clip.samples.clone() }
     if clip.sample_rate < 4000 || clip.sample_rate > 384_000 { fail asr.Bad { why: "$path has a sample rate that cannot be used" } }

@@ -1,0 +1,106 @@
+/// What the domain `voice` does: it takes the work in, and says how far it is. The work itself is in `studio.blood`.
+namespace voice.voice
+
+/// One call waits no longer than this: the router gives up later.
+priv const MOST_WAIT_MS: u64 = 30_000
+priv const USUAL_WAIT_MS: u32 = 20_000
+/// A recording of more bytes than this is refused: it is held in memory.
+priv const MOST_SOUND: u64 = 1_000_000_000
+priv const MOST_TEXT: u64 = 20_000
+
+priv fn me() -> str needs { rpcbin.Caller } { voice.owner_of(rpcbin.Caller.who()) }
+
+/// The job, after at most `ms`, or sooner when it is over.
+priv fn wait(id: str, owner: str, ms: u64) -> VoiceJob needs { Desk, std.sys.Clock } fails { rpcbin.Fault } {
+    let end = std.sys.Clock.now() + std.num.min(ms, MOST_WAIT_MS) * 1_000_000
+    while !Desk.is_over(id) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+    let .Some(j) = Desk.get(id, owner) else { fail voice.missing("there is no job '$id'") }
+    j
+}
+
+priv fn start(w: Work, wait_ms: Option<u32>) -> VoiceJob needs { Desk, std.sys.Clock } fails { rpcbin.Fault } {
+    if !Desk.add(w, voice.now_secs()) { fail voice.broken("$MOST_OPEN jobs are waiting already: ask again later") }
+    wait(w.id, w.owner, (wait_ms ?? USUAL_WAIT_MS).to_u64())?
+}
+
+priv fn id() -> str needs { std.sys.Random } fails { rpcbin.Fault } { voice.new_id() ?? fail voice.broken("this machine gives no random numbers") }
+
+/// One name for a file: no folder, and not hidden.
+priv fn checked_name(name: Option<str>) -> str fails { rpcbin.Fault } {
+    let n = (name ?? "").trim().clone()
+    if n == "" { return n }
+    if n.len() > 120 || n.contains("/") || n.starts_with(".") { fail voice.wrong("'$n' cannot be the name of a file") }
+    drive.check_path(n) catch { drive.Trouble { text, .. } => fail voice.wrong(text) }
+    n
+}
+
+priv fn checked_lang(lang: str) -> str fails { rpcbin.Fault } {
+    for l in languages() { if l.code == lang { return lang.clone() } }
+    fail voice.wrong("'$lang' is not a language of language_list")
+}
+
+priv fn source(sound: Option<rpcbin.Bin>, vfs: Option<str>, path: Option<str>) -> Source needs { voice.Home, rpcbin.Caller, std.sys.Fs } fails { rpcbin.Fault } {
+    if sound is .Some(d) {
+        if path is .Some(_) { fail voice.wrong("give `data` or `path`, not both") }
+        return .Bytes { data: d.bytes.clone() }
+    }
+    let .Some(p) = path else { fail voice.wrong("give the sound: `data`, or `path`") }
+    try {
+        let at = voice.vfs.find(vfs ?? voice.vfs.OWN, p)?
+        let i = drive.item(at)?
+        if i.dir { fail voice.wrong("'$p' is a folder") }
+        if i.size > MOST_SOUND { fail voice.wrong("'$p' is larger than $MOST_SOUND bytes") }
+        .File { path: "${at.root}/${at.path}", name: p.clone() }
+    } catch {
+        drive.Trouble { why, text, .. } => fail if why == .NotFound { voice.missing(text) } else { voice.wrong(text) }
+        rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }
+    }
+}
+
+pub layer VoiceApi.Live: VoiceApi needs { Desk, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn transcribe(req: TranscribeReq) -> VoiceJob fails { rpcbin.Fault } {
+        let names = [n.trim().clone() for n in req.names if n.trim() != ""]
+        start(Work { id: id()?, kind: .Transcribe, owner: me(), source: source(req.data, req.vfs, req.path)?, lang: checked_lang(req.lang)?, detect: req.detect, names, name: checked_name(req.name)? }, req.wait_ms)?
+    }
+    fn speak(req: SpeakReq) -> VoiceJob fails { rpcbin.Fault } {
+        if req.text.trim() == "" { fail voice.wrong("there is no text to speak") }
+        if req.text.len() > MOST_TEXT { fail voice.wrong("the text has more than $MOST_TEXT bytes: speak it in parts") }
+        let temperature = req.temperature ?? 0.3
+        if !(temperature >= 0.0 && temperature <= 2.0) { fail voice.wrong("temperature must be from 0 to 2") }
+        let voice_ = (req.voice ?? "default").clone()
+        if !voices().contains(voice_) { fail voice.wrong("there is no voice '$voice_'. `make models-tts` in blood_voice brings the one named default") }
+        start(Work { id: id()?, kind: .Speak, owner: me(), lang: "en", text: req.text.clone(), voice: voice_, temperature, seed: req.seed, name: checked_name(req.name)? }, req.wait_ms)?
+    }
+    fn detect(req: DetectReq) -> VoiceJob fails { rpcbin.Fault } { start(Work { id: id()?, kind: .Detect, owner: me(), source: source(req.data, req.vfs, req.path)? }, req.wait_ms)? }
+    fn job_get(req: JobGetReq) -> VoiceJob fails { rpcbin.Fault } {
+        let owner = me()
+        if Desk.get(req.id, owner) is .None { fail voice.missing("there is no job '${req.id}'") }
+        wait(req.id, owner, (req.wait_ms ?? 0).to_u64())?
+    }
+    fn job_list() -> std.Vec<VoiceJob> fails { rpcbin.Fault } { Desk.list(me()) }
+    fn job_cancel(id: str) -> VoiceJob fails { rpcbin.Fault } { Desk.cancel(id, me()) ?? fail voice.missing("there is no job '$id'") }
+    fn language_list() -> std.Vec<VoiceLanguage> fails { rpcbin.Fault } { languages() }
+    fn voice_list() -> std.Vec<str> fails { rpcbin.Fault } { voices() }
+}
+
+priv fn languages() -> Vec<VoiceLanguage> {
+    let out = [VoiceLanguage { code: l.0.clone(), name: l.1.clone(), finds: true, speaks: l.0 == "en" } for l in engine.LANGS]
+    for l in engine.MORE { out.push(VoiceLanguage { code: l.0.clone(), name: l.1.clone() }) }
+    out
+}
+
+/// The voices there are: without loading the model, as `tts.Models.load` finds them.
+priv fn voices() -> Vec<str> needs { voice.Home, std.sys.Fs } {
+    let dir = voice.Home.facts().speaker
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists("$dir/model.q8.gguf") ?? false) { return out }
+    if std.sys.Fs.exists("$dir/default-voice.safetensors") ?? false { out.push("default") }
+    for sub in ["voices", "embeddings"] {
+        let .Ok(all) = try std.sys.Fs.list("$dir/$sub") else { continue }
+        for e in all {
+            let .Ok(n) = try std.text.strip_suffix(e.name, ".safetensors") else { continue }
+            if !out.contains(n) { out.push(n.clone()) }
+        }
+    }
+    out
+}

@@ -2,12 +2,33 @@
 
 name              = "blood_voice"
 display           = "Blood Voice"
-description       = "Offline speech to text and text to speech on your own computer, in a window and on the command line, written in Blood."
+description       = "Offline speech to text and text to speech on your own computer: in a window, on the command line and as a service, written in Blood."
 status            = "construction"
 forge_org         = "blood_code"
 forge_repo        = "blood_voice"
 forge_repo_branch = "development"
-services          = []
+
+[[services]]
+name = "blood_voice"
+# The code is in server/. hero_router looks for the schemas here, in `oschema`, a link to `oschemas`.
+path = "services/blood_voice"
+display = "Blood Voice"
+description = "Speech to text and text to speech, on this machine, with the files as a drive."
+version = "0.1.0"
+status = "construction"
+prefix = ""
+purpose = ["rpc"]
+implementation = "other"
+# It has one socket, rpc_bin.sock, and that is not declared: hero_router would take another name than
+# `rpc` as another service.
+sockets = []
+dioxuswidgets = []
+dependencies = []
+
+[[services.binaries]]
+name = "hvoice"
+server_args = ["--server"]
+description = "The server (--server) and the command line."
 
 [[content]]
 name         = "blood_voice_docs"

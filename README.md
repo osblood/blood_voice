@@ -1,36 +1,40 @@
 # blood_voice
 
 Offline speech to text and text to speech on your own computer, written in the language Blood.
-Nothing leaves the machine.
+Nothing leaves the machine. In a window, on the command line, and as a service that others call.
 
 ![The window, with a Dutch recording of which it found the language](docs/blood_voice_manual/img/window.png)
 
 - **Fixed language:** it writes in the language that you choose. Finding it out is an option.
 - **Paragraphs**, by itself.
+- **Speech** from English text, as a WAV file.
+- **Remote:** other programs and other Heroes call it, and reach the recordings, texts and speech as files.
 - **Names:** give it a list of names and rare words, and it spells them right more often.
 
 The manual: [what it is](docs/blood_voice_manual/01_what_it_is.md), [the window](docs/blood_voice_manual/02_use_the_window.md),
-[the command line](docs/blood_voice_manual/03_use_the_command_line.md), [how it is tested](docs/blood_voice_manual/04_how_it_is_tested.md),
+[the command line](docs/blood_voice_manual/03_use_the_command_line.md),
+[from elsewhere](docs/blood_voice_manual/06_use_it_from_elsewhere.md), [how it is tested](docs/blood_voice_manual/04_how_it_is_tested.md),
 [results](docs/blood_voice_manual/05_results.md).
 
 It is a port of [tinyasr](https://github.com/dkaraush/tinyasr) (Rust) to Blood. The models are those of tinyasr.
 
 **What is Blood, and what is not:** all code in this repo is Blood, and the recognizer uses no C and no machine learning
-library. The microphone calls AudioToolbox on macOS and ALSA (`libasound.so.2` via `dlopen`) on Linux. The window is drawn by `ui`, the toolkit that comes with
-Blood, and that has a layer in C/Objective-C between Blood and the OS.
+library. The microphone calls AudioToolbox on macOS and ALSA on Linux, straight from Blood. Two things are not Blood. The
+contract that is packed in `hvoice` goes in through a small C file that `make gen` writes, as in every service of ours. And
+the window is drawn by `ui`, the toolkit that comes with Blood, which has a layer in C/Objective-C between Blood and the OS.
 
 ## Start
 
 ```bash
 make models       # brings the STT models to ~/hero/var/voice (77 MB, once)
 make models-tts   # brings the Phonon 31M Q8_0 TTS model to ~/hero/var/voice/phonon-31m-en (63 MB, once)
-make install      # builds hvoice and htts, and puts them in ~/hero/bin
-hvoice            # opens the STT window
+make run          # builds hvoice, hvoice_ui and htts, puts them in ~/hero/bin, and starts the service
+hvoice_ui         # opens the window
 htts "Hello from Blood OS." -o hello.wav
 hvoice speak "Hello from Blood OS." -o hello.wav
 ```
 
-It needs Blood 0.0.26, and `blood_lib` and `poraui` beside this repo.
+It needs Blood 0.0.28, and `blood_lib` and `poraui` beside this repo.
 
 ```bash
 hvoice --file talk.wav --lang nl --paragraphs --names "Incubaid, Mycelium"
@@ -73,8 +77,11 @@ a long recording.
 |---|---|
 | `lib/asr` | the recognizer. No dependencies |
 | `lib/tts` | pure-Blood Phonon 31M text-to-speech (flow-matching LM + Mimi decoder, 24 kHz WAV) |
-| `lib/mic` | the microphone (AudioToolbox on macOS, ALSA via `libasound.so.2` on Linux) |
-| `app` | `hvoice`: the window, the command line (STT and `hvoice speak`), and the worker |
+| `lib/engine` | the models from their files, WAV files, and words as paragraphs: what the programs share |
+| `lib/mic` | the microphone (AudioToolbox on macOS, ALSA on Linux) |
+| `server` | `hvoice`: the service `blood_voice` and the command line. No window code |
+| `ui` | `hvoice_ui`: the window, and what listens |
+| `services/blood_voice` | the contract: the domains `voice` and `vfs` |
 | `htts` | `htts`: lightweight standalone offline TTS command-line tool |
 
 In `lib/asr`: `tensors` reads the model file, `matrix` is the arithmetic and `quant` that of 8 bits, `sound` the bands of tone, `speech` the VAD,
@@ -100,11 +107,15 @@ tts.write_wav("out.wav", pcm, tts.RATE)?
 ```bash
 make samples    # two short recordings for the tests, by the voices of a Mac
 make check      # types, style and tests
+make test-integration   # the running service, through hero_router. Once before: make run
 make compare    # against tinyasr, on real voices. Once before: make compare-setup
 ```
 
 ## Not here yet
 
+- live dictation from elsewhere: the service takes whole recordings; only the window writes while you speak
+- speech in other languages than English, and sound files other than WAV
+- the microphone on Linux: it compiles, and was not tried on a real one since it is all in Blood
 - languages without spaces (Chinese, Khmer), and models with an LSTM
 
 Licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).

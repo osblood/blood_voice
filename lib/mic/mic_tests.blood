@@ -2,15 +2,15 @@
 namespace mic
 
 test "zero handle mic stop and take are safe" {
-    provide { std.sys.Host, Queue } {
-        let m = Mic { queue: 0, full: 0 }
+    provide { std.sys.Host, std.Unsafe, Queue, Alsa } {
+        let m = Mic {}
         assert m.take().len() == 0
         m.stop()
     }
 }
 
 test "mic start, take, and stop succeed or report non-zero silent code" {
-    provide { std.sys.Host, Queue } {
+    provide { std.sys.Host, std.Unsafe, Queue, Alsa } {
         let started = try {
             let m = Mic.start()?
             let samples = m.take()
@@ -24,5 +24,19 @@ test "mic start, take, and stop succeed or report non-zero silent code" {
             }
         }
         let _ = started
+    }
+}
+
+test "a function of a C library is found by its name, and called" {
+    // As with ALSA, here with a library that every machine has: `toascii` keeps the last seven bits.
+    provide { std.sys.Host, std.Unsafe, Queue, Alsa } {
+        let library = Queue.load(if std.os.target() is .Linux { c"libc.so.6" } else { c"libSystem.B.dylib" }, 1)
+        assert library != 0
+        let at = Queue.find(library, c"toascii")
+        assert at != 0
+        assert Alsa.close(at, 0xC1) == 0x41
+        assert Queue.find(library, c"there_is_no_such_function") == 0
+        assert Queue.unload(library) == 0
+        assert Queue.load(c"libthere_is_none.so.2", 1) == 0
     }
 }

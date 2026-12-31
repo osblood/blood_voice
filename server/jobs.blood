@@ -1,0 +1,125 @@
+/// The jobs: what was asked, and how far it is. In memory only.
+namespace voice.voice
+
+/// Where the sound of a job comes from. `File` has the path on this disk, and the one that the caller gave.
+pub enum Source { None, Bytes { data: Vec<u8> }, File { path: str, name: str } }
+
+/// What the one who does the work needs to know.
+pub struct Work {
+    pub id: str
+    pub kind: JobKind
+    pub owner: str
+    pub source: Source = .None
+    pub lang: str = ""
+    pub detect: bool = false
+    pub names: Vec<str> = []
+    pub text: str = ""
+    pub voice: str = "default"
+    pub temperature: f32 = 0.3
+    pub seed: Option<u64> = .None
+    /// Of the file that it makes, without what stands after the dot. Empty: date and time.
+    pub name: str = ""
+}
+
+priv struct Kept { job: VoiceJob, owner: str, work: Option<Work>, cancel: bool = false }
+
+/// The newest is last.
+pub struct Jobs { priv all: Vec<Kept> }
+
+/// So many may wait or run. Each can hold a recording in memory.
+pub const MOST_OPEN: u64 = 32
+/// So many are remembered.
+pub const MOST_KEPT: u64 = 500
+
+pub fn over(s: JobState) -> bool { s == .Done || s == .Failed || s == .Cancelled }
+
+pub fn Jobs.new() -> Jobs { Jobs { all: [] } }
+
+priv fn Jobs.at(j: Jobs, id: str) -> Option<u64> {
+    for i in 0..j.all.len() { if j.all[i].job.id == id { return .Some(i) } }
+    .None
+}
+
+/// False: there are too many already.
+pub fn Jobs.add(mut j: Jobs, move w: Work, created: i64) -> bool {
+    let open: u64 = 0
+    for k in j.all { if !over(k.job.state) { open += 1 } }
+    if open >= MOST_OPEN { return false }
+    while j.all.len() >= MOST_KEPT {
+        let gone: Option<u64> = .None
+        for i in 0..j.all.len() { if over(j.all[i].job.state) { gone = .Some(i); break } }
+        let .Some(i) = gone else { break }
+        if (try j.all.remove(i)).is_err() { break }
+    }
+    let job = VoiceJob { id: w.id.clone(), kind: w.kind, state: .Queued, lang: w.lang.clone(), text: w.text.clone(), created: rpcbin.Time { secs: created } }
+    let owner = w.owner.clone()
+    j.all.push(Kept { job, owner, work: .Some(move w) })
+    true
+}
+
+pub fn Jobs.get(j: Jobs, id: str, owner: str) -> Option<VoiceJob> {
+    let .Some(i) = j.at(id) else { return .None }
+    if j.all[i].owner == owner { .Some(j.all[i].job.clone()) } else { .None }
+}
+
+/// Whether it is over. One that is not there is.
+pub fn Jobs.is_over(j: Jobs, id: str) -> bool { if j.at(id) is .Some(i) { over(j.all[i].job.state) } else { true } }
+
+pub fn Jobs.list(j: Jobs, owner: str) -> Vec<VoiceJob> {
+    let out: Vec<VoiceJob> = []
+    for n in 0..j.all.len() {
+        let k = j.all[j.all.len() - 1 - n]
+        if k.owner == owner { out.push(VoiceJob { lines: [], ..k.job.clone() }) }
+    }
+    out
+}
+
+pub fn Jobs.cancel(mut j: Jobs, id: str, owner: str) -> Option<VoiceJob> {
+    let .Some(i) = j.at(id) else { return .None }
+    if j.all[i].owner != owner { return .None }
+    if !over(j.all[i].job.state) {
+        j.all[i].cancel = true
+        // One that runs stops by itself, at its next sentence.
+        if j.all[i].job.state == .Queued {
+            j.all[i].job.state = .Cancelled
+            j.all[i].work = .None
+        }
+    }
+    .Some(j.all[i].job.clone())
+}
+
+/// The work of a job that begins now. `.None`: it was cancelled.
+pub fn Jobs.begin(mut j: Jobs, id: str) -> Option<Work> {
+    let .Some(i) = j.at(id) else { return .None }
+    if j.all[i].job.state != .Queued { return .None }
+    j.all[i].job.state = .Running
+    j.all[i].work.take()
+}
+
+/// What there is now. False: stop, somebody cancelled it.
+pub fn Jobs.tell(mut j: Jobs, job: VoiceJob) -> bool {
+    let .Some(i) = j.at(job.id) else { return false }
+    if over(job.state) && j.all[i].cancel { j.all[i].job = VoiceJob { state: .Cancelled, error: .None, ..job.clone() } } else { j.all[i].job = job.clone() }
+    !j.all[i].cancel
+}
+
+/// What the methods do with them.
+pub shareable service Desk {
+    fn add(w: Work, created: i64) -> bool
+    fn get(id: str, owner: str) -> Option<VoiceJob>
+    fn is_over(id: str) -> bool
+    fn list(owner: str) -> Vec<VoiceJob>
+    fn cancel(id: str, owner: str) -> Option<VoiceJob>
+}
+
+pub layer Desk.Of(jobs: std.sync.Mutex<Jobs>, orders: std.sync.Channel<str>): Desk {
+    fn add(w: Work, created: i64) -> bool {
+        let id = w.id.clone()
+        if !(jobs.with { mut j => j.add(w.clone(), created) }) { return false }
+        orders.send(id) is .Ok(_)
+    }
+    fn get(id: str, owner: str) -> Option<VoiceJob> { jobs.with { mut j => j.get(id, owner) } }
+    fn is_over(id: str) -> bool { jobs.with { mut j => j.is_over(id) } }
+    fn list(owner: str) -> Vec<VoiceJob> { jobs.with { mut j => j.list(owner) } }
+    fn cancel(id: str, owner: str) -> Option<VoiceJob> { jobs.with { mut j => j.cancel(id, owner) } }
+}

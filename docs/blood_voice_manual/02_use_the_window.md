@@ -1,6 +1,6 @@
 # Using the Window
 
-The `hvoice` window gives you live microphone dictation and fast WAV file transcription with automatic paragraph formatting, custom vocabulary hints, and one-click clipboard copy.
+The window `hvoice_ui` gives you live microphone dictation and fast WAV file transcription with automatic paragraph formatting, custom vocabulary hints, and one-click clipboard copy.
 
 ## 5-Minute Walkthrough
 
@@ -13,17 +13,17 @@ Run these once from the `blood_voice` repository:
 ```bash
 make models       # downloads STT, VAD, language, and paragraph models (77 MB)
 make models-tts   # optional: downloads Phonon 31M English TTS model (~65 MB)
-make install      # builds and installs hvoice and htts into ~/hero/bin
+make install      # builds and installs hvoice, hvoice_ui and htts into ~/hero/bin
 ```
 
 Models are stored in `~/hero/var/voice` by default. If your system has a packaged copy at `/opt/hero-blood/share/voice` or you set `HERO_VOICE_MODELS_DIR`, `hvoice` finds them automatically.
 
 ### 2. Open the window
 
-Launch `hvoice` from your terminal or app launcher:
+Launch `hvoice_ui` from your terminal or app launcher:
 
 ```bash
-hvoice
+hvoice_ui
 ```
 
 The window opens in the **Ready** state with the language strip, **Find out** toggle, **Speak** button, custom names field, and WAV file path field.

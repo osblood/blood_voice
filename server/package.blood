@@ -1,0 +1,15 @@
+/// `hvoice`: the service blood_voice and its command line. No window and no microphone: those are in `ui/`.
+Package {
+    name: "voice"
+    entry: "voice.main"
+    // services/blood_voice in the program: gen/carried.c is made by `make gen`.
+    ffi: Ffi { symbols: ["hero_carried_*"], common: Link { c_sources: ["gen/carried.c"], include_dirs: ["gen"] } }
+    deps: [
+        Dep { name: "asr", source: .Path { path: "../lib/asr" } }
+        Dep { name: "tts", source: .Path { path: "../lib/tts" } }
+        Dep { name: "engine", source: .Path { path: "../lib/engine" } }
+        Dep { name: "rpcbin" }
+        Dep { name: "command_line" }
+        Dep { name: "drive", caps: [.Fs, .Random] }
+    ]
+}

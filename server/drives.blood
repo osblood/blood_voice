@@ -1,0 +1,38 @@
+/// The drives: `voice` with the files of who calls, and for an admin `everyone`, with those of all.
+namespace voice.vfs
+
+pub const OWN: str = "voice"
+pub const ALL: str = "everyone"
+
+/// In the list of locks every file has one name, whichever drive one comes through.
+priv const ONE: str = "files"
+
+/// The folders of an owner, when they are not there yet.
+pub fn make_folders(owner: str) needs { voice.Home, std.sys.Fs } fails { drive.Trouble } {
+    let f = voice.Home.facts()
+    for d in voice.FOLDERS { std.sys.Fs.make_dir_all("${f.files}/$owner/$d") catch { _ => fail drive.trouble(.Other, "the folder $d cannot be made") } }
+    std.sys.Fs.make_dir_all(f.temp) catch { _ => fail drive.trouble(.Other, "the folder for uploads cannot be made") }
+}
+
+priv fn all_seen() -> bool needs { rpcbin.Caller } { let w = rpcbin.Caller.who(); w.box || w.admin }
+
+/// Where a path of a drive is on this disk.
+pub fn find(vfs: str, path: str) -> drive.Spot needs { voice.Home, rpcbin.Caller, std.sys.Fs } fails { drive.Trouble } {
+    drive.check_path(path)?
+    let root = voice.Home.facts().files
+    if vfs == OWN {
+        let owner = voice.owner_of(rpcbin.Caller.who())
+        make_folders(owner)?
+        return drive.Spot { root, path: if path == "" { owner } else { "$owner/$path" } }
+    }
+    if vfs != ALL || !all_seen() { fail drive.trouble(.NotFound, "there is no drive '$vfs'") }
+    make_folders(voice.OURS)?
+    drive.Spot { root, path: path.clone() }
+}
+
+priv fn drives() -> Vec<VfsInfo> needs { rpcbin.Caller } {
+    let out: Vec<VfsInfo> = []
+    if all_seen() { out.push(VfsInfo { id: ALL.clone(), name: "Voice of everyone", description: .Some("The recordings, texts and speech of all who use this Hero"), features: [.Write] }) }
+    out.push(VfsInfo { id: OWN.clone(), name: "Voice", description: .Some("Your recordings, the texts of them, and the speech that was made"), features: [.Write] })
+    out
+}

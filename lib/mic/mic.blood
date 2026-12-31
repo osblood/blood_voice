@@ -1,5 +1,6 @@
 /// The microphone. `Mic.start`, then `take` what was said since the last time, at least each second, then `stop`.
-/// Uses AudioToolbox on macOS and ALSA (`libasound.so.2` via `dlopen`) on Linux.
+/// On macOS it is AudioToolbox. On Linux it is ALSA, which is looked for when it starts: a machine without it can run the
+/// program too, and hears why it does not listen.
 namespace mic
 
 /// Samples in a second: one channel.
@@ -39,12 +40,23 @@ pub shareable extern service Queue {
     @target(os: "macos")
     fn copy(@ptr mut to: [i16], data: u64, bytes: u64) -> u64 = "memcpy"
 
-    @target(os: "linux")
-    fn linux_start(rate: u32, mut handle: u64) -> i32 = "blood_mic_linux_start"
-    @target(os: "linux")
-    fn linux_take(handle: u64, @ptr mut to: [i16], max_frames: u32) -> i32 = "blood_mic_linux_take"
-    @target(os: "linux")
-    fn linux_stop(handle: u64) = "blood_mic_linux_stop"
+    fn load(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn unload(library: u64) -> i32 = "dlclose"
+}
+
+/// The functions of ALSA, each called by the address where it was found.
+pub shareable extern service Alsa {
+    @indirect
+    fn open(at: u64, mut pcm: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32
+    @indirect
+    fn setup(at: u64, pcm: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency_us: u32) -> i32
+    @indirect
+    fn read(at: u64, pcm: u64, @ptr mut to: [i16], frames: u64) -> i64
+    @indirect
+    fn recover(at: u64, pcm: u64, code: i32, silent: i32) -> i32
+    @indirect
+    fn close(at: u64, pcm: u64) -> i32
 }
 
 /// The buffers that are full and not taken yet, the oldest first.
@@ -56,9 +68,15 @@ fn full(user: u64, _queue: u64, buffer: u64, _when: u64, _packets: u32, _descrip
     for _ in 0..100_000 { if std.hot.try_with_box_mut<Full, ()>(user, { mut s => s.buffers.push(buffer) }) is .Some(_) { return } }
 }
 
-pub struct Mic { queue: u64, full: u64 }
+/// `queue` is the open device. The last four are only for Linux: the library, and where its functions are.
+pub struct Mic { queue: u64 = 0, full: u64 = 0, library: u64 = 0, read: u64 = 0, recover: u64 = 0, close: u64 = 0 }
 
-pub fn Mic.start() -> Mic needs { Queue } fails { Silent } {
+/// ALSA is not on this machine, or it lacks a function.
+const NO_ALSA: i32 = -2
+/// No sound yet: EAGAIN.
+const NOT_YET: i64 = -11
+
+pub fn Mic.start() -> Mic needs { Queue, Alsa } fails { Silent } {
     if std.os.target() is .MacOs {
         let .Ok(box) = std.hot.try_box_new_shared(Full {}) else { fail Silent { code: -1 } }
         // Linear PCM ("lpcm"), 16 bits, signed, packed. The system turns what the microphone gives into this.
@@ -78,17 +96,42 @@ pub fn Mic.start() -> Mic needs { Queue } fails { Silent } {
         }
         m
     } else if std.os.target() is .Linux {
-        let handle: u64 = 0
-        let code = Queue.linux_start(RATE, mut handle)
-        if code != 0 || handle == 0 { fail Silent { code: if code != 0 { code } else { -1 } } }
-        Mic { queue: handle, full: 0 }
+        start_alsa()?
     } else {
         fail Silent { code: -38 }
     }
 }
 
+fn start_alsa() -> Mic needs { Queue, Alsa } fails { Silent } {
+    if !(std.os.target() is .Linux) { fail Silent { code: NO_ALSA } }
+    // RTLD_LAZY.
+    let library = Queue.load(c"libasound.so.2", 1)
+    if library == 0 { fail Silent { code: NO_ALSA } }
+    let m = Mic { library, read: Queue.find(library, c"snd_pcm_readi"), recover: Queue.find(library, c"snd_pcm_recover"), close: Queue.find(library, c"snd_pcm_close") }
+    let open = Queue.find(library, c"snd_pcm_open")
+    let setup = Queue.find(library, c"snd_pcm_set_params")
+    let code = NO_ALSA
+    if open != 0 && setup != 0 && m.read != 0 && m.recover != 0 && m.close != 0 {
+        for name in [c"default", c"pulse", c"pipewire"] {
+            let pcm: u64 = 0
+            // Capture, and do not wait.
+            code = Alsa.open(open, mut pcm, name, 1, 1)
+            if code < 0 { continue }
+            // S16_LE, interleaved, one channel, at another rate when the device wants that, and 0.05 s behind.
+            code = Alsa.setup(setup, pcm, 2, 3, 1, RATE, 1, 50_000)
+            if code >= 0 {
+                m.queue = pcm
+                return m
+            }
+            let _ = Alsa.close(m.close, pcm)
+        }
+    }
+    m.stop()
+    fail Silent { code }
+}
+
 /// What was said since the last time.
-pub fn Mic.take(m: Mic) -> Vec<f32> needs { Queue } {
+pub fn Mic.take(m: Mic) -> Vec<f32> needs { Queue, Alsa } {
     let out: Vec<f32> = []
     let some = Vec.filled<i16>(PART.to_u64(), 0)
     if std.os.target() is .MacOs {
@@ -104,17 +147,18 @@ pub fn Mic.take(m: Mic) -> Vec<f32> needs { Queue } {
     } else if std.os.target() is .Linux {
         if m.queue == 0 { return out }
         for _ in 0..PARTS {
-            let got = Queue.linux_take(m.queue, mut some, PART)
+            let got = Alsa.read(m.read, m.queue, mut some, PART.to_u64())
+            // After sound was lost, because nobody took it in time, it must be set right once.
+            if got < 0 && got != NOT_YET && Alsa.recover(m.recover, m.queue, got.to_i32(), 1) >= 0 { got = Alsa.read(m.read, m.queue, mut some, PART.to_u64()) }
             if got <= 0 { break }
-            let n = std.num.min(got.to_u32(), PART).to_u64()
-            for i in 0..n { out.push(some[i].to_f32() / 32768.0) }
-            if got.to_u32() < PART { break }
+            for i in 0..std.num.min(got.to_u64(), some.len()) { out.push(some[i].to_f32() / 32768.0) }
+            if got < PART.to_i64() { break }
         }
     }
     out
 }
 
-pub fn Mic.stop(m: Mic) needs { Queue } {
+pub fn Mic.stop(m: Mic) needs { Queue, Alsa } {
     if std.os.target() is .MacOs {
         if m.queue != 0 {
             let _ = Queue.end(m.queue, 1)
@@ -122,6 +166,7 @@ pub fn Mic.stop(m: Mic) needs { Queue } {
         }
         let _ = std.hot.try_box_drop<Full>(m.full)
     } else if std.os.target() is .Linux {
-        if m.queue != 0 { Queue.linux_stop(m.queue) }
+        if m.queue != 0 { let _ = Alsa.close(m.close, m.queue) }
+        if m.library != 0 { let _ = Queue.unload(m.library) }
     }
 }

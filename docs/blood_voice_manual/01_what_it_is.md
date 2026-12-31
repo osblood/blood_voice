@@ -7,11 +7,11 @@ Blood Voice turns speech into text and text into speech directly on your own com
 
 ## Capabilities at a Glance
 
-Blood Voice ships two programs built in Blood: **`hvoice`** (desktop window and command-line speech recognizer, plus `hvoice speak`) and **`htts`** (standalone offline English text-to-speech command).
+Blood Voice has three programs, written in Blood: **`hvoice`** (the command line, and the service that others call), **`hvoice_ui`** (the window) and **`htts`** (only English text to speech).
 
 ```mindmap
 # Blood Voice
-- Desktop Window (hvoice)
+- Desktop Window (hvoice_ui)
   - Live microphone dictation
   - WAV file transcription
   - Automatic paragraphs
@@ -22,6 +22,10 @@ Blood Voice ships two programs built in Blood: **`hvoice`** (desktop window and 
   - Paragraph formatting
   - Language check (--which)
   - Text paragraphing (--text)
+- Service (hvoice --server)
+  - Jobs over binary RPC and JSON
+  - Files as a drive (vfs)
+  - Own files for each person
 - Text to Speech (htts)
   - Offline Phonon 31M model
   - 24 kHz mono WAV output
@@ -36,11 +40,12 @@ Blood Voice ships two programs built in Blood: **`hvoice`** (desktop window and 
 
 | Capability | How you use it |
 |---|---|
-| Write while you speak | Open the `hvoice` window on macOS (AudioToolbox) or Linux (ALSA) |
-| Transcribe a recording | Pass any WAV file in the `hvoice` window or via `hvoice --file` |
+| Write while you speak | Open the window `hvoice_ui` on macOS (AudioToolbox) or Linux (ALSA) |
+| Transcribe a recording | Pass any WAV file in the window or via `hvoice --file` |
 | Automatic paragraphs | Splits texts of 300 characters or more into paragraphs by topic |
 | Spell names right | Give it a comma-separated list of names and rare words |
 | Detect the language | Off by default; enable **Find out** or `--detect` only when needed |
+| Use it from elsewhere | Call the service `blood_voice`: [Use It from Elsewhere](06_use_it_from_elsewhere.md) |
 | Speak text aloud | Generate 24 kHz English WAV files offline with `htts` or `hvoice speak` |
 
 <!-- mdbooklet:avoid-break-end -->
@@ -53,10 +58,10 @@ Blood Voice ships two programs built in Blood: **`hvoice`** (desktop window and 
 
 | Feature | Languages | Where available |
 |---|---|---|
-| Speech to text | English, Dutch, Spanish, Italian, Portuguese | Desktop window and command line |
-| Speech to text | Swedish, Danish, Norwegian (Bokmål & Nynorsk), Icelandic, Afrikaans | Command line (`--lang`) |
+| Speech to text | English, Dutch, Spanish, Italian, Portuguese | Window, command line and service |
+| Speech to text | Swedish, Danish, Norwegian (Bokmål & Nynorsk), Icelandic, Afrikaans | Command line (`--lang`) and the service |
 | Language detection | English, Dutch, Spanish, Italian, Portuguese | Desktop window (**Find out**) and CLI (`--detect`, `--which`) |
-| Text to speech | English (Phonon 31M Q8\_0) | Command line (`htts`, `hvoice speak`) |
+| Text to speech | English (Phonon 31M Q8\_0) | Command line (`htts`, `hvoice speak`) and the service |
 
 <!-- mdbooklet:avoid-break-end -->
 

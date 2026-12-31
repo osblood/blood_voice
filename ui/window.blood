@@ -1,7 +1,5 @@
 /// The window: choose a language, speak or name a file, and read.
-namespace hvoice
-
-const LANGS: [(str, str); 5] = [("en", "English"), ("nl", "Nederlands"), ("es", "Español"), ("it", "Italiano"), ("pt", "Português")]
+namespace hvoice_ui
 
 enum Msg { Lang { nav: poraui.Navigation }, Speak, Stop, Path { text: str }, Names { text: str }, Detect, Read, Clear, Copy, Dismiss }
 
@@ -13,8 +11,8 @@ struct Model {
     lang: u64 = 0
     doing: Doing = .Nothing
     /// The paragraphs: those of the recordings before, and those of this one.
-    old: Vec<Line> = []
-    lines: Vec<Line> = []
+    old: Vec<engine.Line> = []
+    lines: Vec<engine.Line> = []
     /// New text has come: the window shows its end.
     fresh: bool = false
     /// Names to expect, with commas between them.
@@ -36,7 +34,7 @@ struct Model {
 
 fn Model.new() -> Model { Model { theme: poraui.theme.Theme.skin(.Dark, .Default) } }
 
-fn Model.code(s: Model) -> str { LANGS[s.lang].0.clone() }
+fn Model.code(s: Model) -> str { engine.LANGS[s.lang].0.clone() }
 
 fn Model.order(mut s: Model, move o: Order, doing: Doing) {
     s.doing = doing
@@ -51,7 +49,7 @@ fn Model.order(mut s: Model, move o: Order, doing: Doing) {
     s.orders.push(move o)
 }
 
-fn Model.wish(s: Model) -> Wish { Wish { lang: s.code(), names: names_in(s.names), detect: s.detect } }
+fn Model.wish(s: Model) -> Wish { Wish { lang: s.code(), names: engine.names_in(s.names), detect: s.detect } }
 
 /// Takes in what the worker says.
 fn Model.hear(mut s: Model, move n: News) {
@@ -59,9 +57,9 @@ fn Model.hear(mut s: Model, move n: News) {
         .Loading => {}
         .Asking => if s.doing == .Loading { s.doing = .Asking }
         .Found { lang, sure, used } => {
-            let name = LANGS[place_of(lang)].1
+            let name = engine.LANGS[place_of(lang)].1
             let part = std.f32.round(sure * 100.0).to_u64()
-            s.found = if used { "Found: $name ($part%)" } else { "Not sure (perhaps $name, $part%): it writes in ${LANGS[s.lang].1}" }
+            s.found = if used { "Found: $name ($part%)" } else { "Not sure (perhaps $name, $part%): it writes in ${engine.LANGS[s.lang].1}" }
         }
         .Listening => if s.doing == .Loading || s.doing == .Asking { s.doing = .Listening }
         .Level { level, seconds } => {
@@ -122,7 +120,7 @@ impl ui.App<Msg> for Model {
                     poraui.chip(mut v, "status", word, t, poraui.Chip { color })
                 }
                 let items: Vec<poraui.Item> = []
-                for (code, name) in LANGS { items.push(poraui.Item { key: code.clone(), label: name.clone() }) }
+                for (code, name) in engine.LANGS { items.push(poraui.Item { key: code.clone(), label: name.clone() }) }
                 v.row("langs", ui.Box { gap: 16.0, align: .Center }) { mut v =>
                     poraui.tabs(mut v, "lang", items, s.lang, t, poraui.Tabs { disabled: busy }) { nav => .Lang { nav } }
                     poraui.switch(mut v, "detect", "Find out", s.detect, t, poraui.Choice { disabled: busy }, .Detect)
@@ -175,7 +173,7 @@ impl ui.App<Msg> for Model {
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         match msg {
             .Lang { nav } => {
-                s.lang = std.num.min(nav.index, LANGS.len() - 1)
+                s.lang = std.num.min(nav.index, engine.LANGS.len() - 1)
                 if nav.from_key { cmds.focus(nav.target) }
             }
             .Speak => {
@@ -237,8 +235,8 @@ fn scene(name: str) -> Model {
     }
     if name == "listening" || name == "written" {
         s.lines = [
-            Line { text: "Goedemorgen, mijn naam is Sander.", start: 0.2, end: 2.1 }
-            Line { text: "Vandaag praten we over het weer in Nederland, en omdat dat altijd verandert, duurt deze zin wat langer dan er op één regel past.", start: 2.6, end: 9.4 }
+            engine.Line { text: "Goedemorgen, mijn naam is Sander.", start: 0.2, end: 2.1 }
+            engine.Line { text: "Vandaag praten we over het weer in Nederland, en omdat dat altijd verandert, duurt deze zin wat langer dan er op één regel past.", start: 2.6, end: 9.4 }
         ]
     }
     if name == "written" {

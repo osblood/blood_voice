@@ -1,6 +1,6 @@
 # Results
 
-Written by `make compare` on 30 December 2026, on an Apple M5 Max. Do not change it by hand. How to read it: [How it is tested](04_how_it_is_tested.md).
+Written by `make compare` on 31 December 2026, on an Apple M5 Max. Do not change it by hand. How to read it: [How it is tested](04_how_it_is_tested.md).
 
 ## The words
 

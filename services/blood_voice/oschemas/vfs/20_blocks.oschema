@@ -1,0 +1,24 @@
+# vfs: blocks and changes, so only what is new travels
+
+VfsBlock = {
+  id:   obin                   # BLAKE3 of the content, 32 bytes
+  size: u32                    # max 262144
+}
+
+VfsFileBlocks = {
+  etag:   str
+  size:   u64
+  blocks: [VfsBlock]           # in order; max 10000
+  next?:  u64                  # offset to go on from; ?=last page
+}
+
+VfsChange = {
+  path: str
+  gone: bool
+}
+
+VfsChanges = {
+  items: [VfsChange]
+  mark:  str                   # give as `since` next time
+  reset: bool                  # mark too old: read all again
+}

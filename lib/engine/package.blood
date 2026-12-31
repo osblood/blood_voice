@@ -1,0 +1,8 @@
+/// `engine`: the models from their files, sound from a WAV file, and words as paragraphs: for all programs here.
+Package {
+    name: "engine"
+    deps: [
+        Dep { name: "asr", source: .Path { path: "../asr" } }
+        Dep { name: "audio", source: .Blood }
+    ]
+}

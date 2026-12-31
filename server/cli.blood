@@ -1,0 +1,166 @@
+/// The command line on files: it works by itself, without the server.
+namespace voice
+
+/// What the command line asks of a file.
+struct Asked { path: str, lang: str, names: Vec<str> = [], detect: bool = false, beam: u64 = asr.BEAM, paragraphs: bool = false, as_tinyasr: bool = false, floats: bool = false }
+
+/// The words of a file, a line for each, with their times. Or its text, in paragraphs.
+fn print_words(a: Asked) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let dir = engine.models_dir()
+    let sound = engine.load_sound(a.path)?
+    let lang = a.lang.clone()
+    if a.detect {
+        let l = engine.load_detector(dir, a.floats)?
+        let t0 = std.perf.now_ns()
+        if l.detect(sound[0..engine.first_minute(sound)], engine.codes()) is .Some(g) {
+            if g.sure > engine.SURE { lang = g.lang.clone() }
+            std.sys.Stdio.eprintln("language ${g.lang} ${two(g.sure.to_f64())}, writes $lang, ${engine.since(t0) / 1_000_000} ms")
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let m = engine.load_models(dir, lang, a.floats)?
+    let t1 = std.perf.now_ns()
+    let t = asr.Transcription.new(m, lang, a.beam)?
+    t.expect(m, a.names)
+    if a.as_tinyasr { t.as_tinyasr() }
+    t.push(sound)
+    t.finish()
+    let all: Vec<asr.Word> = []
+    while t.next(m) is .Some(ws) {
+        for w in ws {
+            if !a.paragraphs { print_line("${two(w.start)} ${two(w.end)} ${w.text}")? }
+            all.push(w.clone())
+        }
+    }
+    let ms = engine.since(t1) / 1_000_000
+    if a.paragraphs {
+        let first = true
+        for l in engine.in_lines(engine.load_paragraphs(dir)?, all, lang) {
+            if !first { print_line("")? }
+            first = false
+            print_line(l.text)?
+        }
+    }
+    std.sys.Stdio.eprintln("load ${(t1 - t0) / 1_000_000} ms, sound ${sound.len() * 1000 / asr.RATE} ms, words $ms ms")
+}
+
+fn spaced(ws: Vec<str>) -> str {
+    let out = ""
+    for w in ws {
+        if out != "" { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+/// A text file in paragraphs. An empty line comes before a paragraph, and none before what is only a new line.
+fn print_text(path: str, lang: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let text = std.text.from_utf8_slice(std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $path" } }) catch { _ => fail asr.Bad { why: "$path is not text" } }
+    let words = std.text.split_whitespace(text)
+    let from: u64 = 0
+    for b in engine.load_paragraphs(engine.models_dir())?.breaks(words, lang) {
+        print_line("${spaced(words.slice(from, b.word))}${if b.paragraph { "\n" } else { "" }}")?
+        from = b.word
+    }
+    print_line(spaced(words.slice(from, words.len())))?
+}
+
+/// The language of each file, and how sure that is.
+fn print_langs(langs: Vec<str>, paths: Vec<str>, floats: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let l = engine.load_detector(engine.models_dir(), floats)?
+    for p in paths {
+        let sound = engine.load_sound(p)?
+        if l.detect(sound[0..engine.first_minute(sound)], langs) is .Some(g) {
+            let n = std.f32.round(g.sure * 10000.0).to_u64()
+            print_line("${g.lang} ${n / 10000}.${n / 1000 % 10}${n / 100 % 10}${n / 10 % 10}${n % 10}")?
+        } else { print_line("none 0")? }
+    }
+}
+
+/// A file as if someone speaks it now: what the window shows, each 0.3 s. `>` before what is finished.
+fn print_live(path: str, lang: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { asr.Bad } {
+    let m = engine.load_models(engine.models_dir(), lang)?
+    let sound = engine.load_sound(path)?
+    let t = asr.Transcription.new(m, lang)?
+    t.live(m)
+    let step = asr.RATE * 3 / 10
+    let at: u64 = 0
+    while at < sound.len() {
+        let end = std.num.min(at + step, sound.len())
+        t.push(sound.slice(at, end))
+        while t.next(m) is .Some(ws) { print_line("> ${engine.text_of(ws)}")? }
+        let soon = t.preview(m)
+        if soon != "" { print_line("${two(end.to_f64() / asr.RATE.to_f64())} $soon")? }
+        at = end
+    }
+    t.finish()
+    while t.next(m) is .Some(ws) { print_line("> ${engine.text_of(ws)}")? }
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } fails { asr.Bad } {
+    std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => fail asr.Bad { why: "Cannot write the words out" } }
+}
+
+/// With two decimals.
+fn two(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let r = n % 100
+    if r < 10 { "${n / 100}.0$r" } else { "${n / 100}.$r" }
+}
+
+/// What stands after `name` on the command line.
+fn after(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+/// What is asked of a file. `.None`: it is another command.
+fn on_files(args: Vec<str>) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() > 0 && args[0] == "speak" { return .Some(tts.speak_cli(args.slice(1, args.len()))) }
+    if after(args, "--text") is .Some(path) {
+        try { print_text(path, after(args, "--lang") ?? "en")? } catch {
+            asr.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                return .Some(1)
+            }
+        }
+        return .Some(0)
+    }
+    if after(args, "--which") is .Some(langs) {
+        let paths: Vec<str> = []
+        let past = false
+        for i in 0..args.len() {
+            if past { paths.push(args[i].clone()) }
+            if i > 0 && args[i - 1] == "--which" { past = true }
+        }
+        try { print_langs(std.text.split(langs, ","), paths, args.contains("--floats"))? } catch {
+            asr.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                return .Some(1)
+            }
+        }
+        return .Some(0)
+    }
+    if after(args, "--file") is .Some(path) {
+        let live = args.contains("--live")
+        try {
+            if live {
+                print_live(path, after(args, "--lang") ?? "en")?
+                return .Some(0)
+            }
+            let beam = if after(args, "--beam") is .Some(b) { std.text.parse_u64(b)? } else { asr.BEAM }
+            print_words(Asked { path: path.clone(), lang: after(args, "--lang") ?? "en", names: engine.names_in(after(args, "--names") ?? ""), detect: args.contains("--detect"), beam, paragraphs: args.contains("--paragraphs"), as_tinyasr: args.contains("--as-tinyasr"), floats: args.contains("--floats") })?
+        } catch {
+            std.Malformed | std.Overflow => {
+                std.sys.Stdio.eprintln("--beam needs a number, such as 4")
+                return .Some(1)
+            }
+            asr.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                return .Some(1)
+            }
+        }
+        return .Some(0)
+    }
+    .None
+}

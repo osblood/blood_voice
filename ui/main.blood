@@ -1,0 +1,65 @@
+/// `hvoice_ui`: speech to text in a window. The command line and the server are `hvoice`, in `server/`.
+namespace hvoice_ui
+
+const SCENES: [str; 5] = ["empty", "asking", "listening", "written", "problem"]
+
+fn wants_capture(args: Vec<str>) -> bool {
+    for a in args { for w in ["--list-scenes", "--scene", "--snap", "--strip", "--out", "--video", "--trace"] { if a == w { return true } } }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, std.Unsafe, mic.Queue, mic.Alsa } {
+        let args = std.os.args()
+        if wants_capture(args) {
+            return poraui.capture.command<Model, Msg>("Blood Voice", poraui.capture.Size { width: 760, height: 620 }, SCENES) { o => scene(o.scene) }
+        }
+        if command_line.standard(command_line.About { name: "hvoice_ui", version: "0.1.0", line: "Speech to text, in a window", serves: false, window: true }, args) is .Some(code) { return code }
+        // Before the first task: one that was made earlier is ended by these signals, and all with it.
+        let watch = rpcbin.stop_signals() catch { e => {
+            std.sys.Stdio.eprintln("signals: ${e.kind}")
+            return 1
+        } }
+        defer { std.sys.Signals.close(move watch) ?? () }
+        let dir = engine.models_dir()
+        let sdir = state_dir()
+        let orders = std.sync.Channel.unbounded<Order>()
+        let news = std.sync.Channel.unbounded<News>()
+        let s = Model.new()
+        s.lang = place_of(remembered(sdir, "language"))
+        s.names = remembered(sdir, "names")
+        let saved = s.lang
+        let saved_names = s.names.clone()
+        let code: u8 = 0
+        scope {
+            let worker = fork { work(dir, orders, news) }
+            code = ui_debug.run_with_window(
+                "Blood Voice", 760.0, 620.0, ui.tokens.Theme.Dark, watch, mut s, { s, mut v => ui.App.draw(s, mut v) },
+                { mut s, move msg, move cmds => { ui.App.on(mut s, msg, mut cmds); cmds } },
+                { mut s, move seen =>
+                    for o in move std.mem.take(mut s.orders) { let _ = orders.send(move o) }
+                    if s.lang != saved {
+                        saved = s.lang
+                        remember(sdir, "language", s.code())
+                    }
+                    if s.names != saved_names {
+                        saved_names = s.names.clone()
+                        remember(sdir, "names", s.names)
+                    }
+                    let changed = false
+                    while news.try_recv() is .Ok(n) {
+                        changed = true
+                        s.hear(move n)
+                    }
+                    // Far down, so that the end of the text is in view.
+                    let then: Option<ui.Input> = if std.mem.replace(mut s.fresh, false) { .Some(.Wheel { x: seen.w / 2.0, y: seen.h - 130.0, dy: 100000.0 }) } else { .None }
+                    ui_debug.Turn { changed, then, wish: ui_debug.Wish { copy: s.copy.take() } }
+                })
+            orders.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        code
+    }
+}

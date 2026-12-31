@@ -1,0 +1,16 @@
+# vfs: uploads and locks
+
+# A file on its way in. Belongs to the caller, not to the session.
+VfsUpload = {
+  id:       str @nonblank
+  path:     str
+  received: u64                # bytes
+  ends_at:  otime              # moves on with each write
+}
+
+VfsLock = {
+  id:      str                 # ""=held by somebody else
+  path:    str
+  holder:  str                 # name to show
+  ends_at: otime
+}

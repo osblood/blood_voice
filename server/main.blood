@@ -1,0 +1,113 @@
+/// The service blood_voice and its command line `hvoice`: which layer does which domain, and the commands that are its
+/// own. The standard commands, such as `--start` and `--status`, are in the library `command_line`.
+namespace voice
+
+pub const NAME: str = "blood_voice"
+pub const VERSION: str = "0.1.0"
+priv const ABOUT: str = "Speech to text and text to speech, on this machine"
+
+priv const OWN: str = "
+  --file SOUND.wav --lang nl       the words of a recording, with their times
+      --paragraphs                 as text in paragraphs
+      --names \"Ada, Van Dijk\"      names to expect
+      --detect                     find out the language first
+      --live                       what one would see while it is spoken
+      --beam N --floats            how it looks for the words
+  --which en,nl SOUND.wav ...      the language of each recording
+  --text TEXT.txt --lang en        a text in paragraphs
+  speak \"TEXT\" -o OUT.wav          a text as speech, in English
+"
+
+/// `COMMIT` is in `stamp.blood`, which `make` writes.
+priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.About { name: NAME, version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
+
+/// What runs for each call.
+priv layer App(methods: Vec<rpcbin.Method>, router: rpcbin.Peer, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>): rpcbin.Handler needs { Home, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
+        may_call(router, who, methods[index].full)?
+        provide { rpcbin.Caller.Is(who), voice.voice.Desk.Of(jobs, orders), drive.Desks.Of(desk, change) } {
+            provide { voice.voice.VoiceApi.Live, voice.vfs.VfsApi.Live } { rpc_dispatch(index, who, params)? }
+        }
+    }
+    fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } { rpcbin.no_stream()? }
+    /// The files are always there for a call, also when many wait for their job.
+    fn may_wait(index: u64) -> bool { waits(methods[index].full) }
+}
+
+fn waits(full: str) -> bool {
+    for m in ["/transcribe", "/speak", "/detect", "/job_get"] { if full.ends_with(m) { return true } }
+    false
+}
+
+/// This Hero and its admins can do all. Another person or Hero may do what the router lets them, and each has their own
+/// files and jobs: see `owner_of`.
+priv fn may_call(router: rpcbin.Peer, who: rpcbin.SessionInfo, full: str) needs { std.sys.Net } fails { rpcbin.Fault } {
+    if who.box || who.admin { return }
+    let name = full.split("/")
+    if !who.anonymous && (who.user_key is .Some(_) || who.router_key is .Some(_)) {
+        let ok = provide { rpcbin.Sessions.Remote(router) } {
+            rpcbin.Sessions.session_may(rpcbin.MayQuestion { rpc_session: who.rpc_session.clone(), service: name[0].clone(), domain: name[1].clone(), method: name[2].clone() })?
+        }
+        if ok { return }
+    }
+    who.require_admin()?
+}
+
+priv fn listen(server: rpcbin.Server, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>) -> u8
+    needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    let bus = rpcbin.Bus.new()
+    defer rpcbin.Bus.close(move bus)
+    let desk = std.sync.Mutex.new(drive.Desk.new())
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    let change: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    defer { let _ = std.sync.Mutex.into_inner(move change) }
+    serve_with(server, bus, watch, jobs, orders, desk, change)
+}
+
+priv fn serve_with(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, jobs: std.sync.Mutex<voice.voice.Jobs>, orders: std.sync.Channel<str>, desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>) -> u8
+    needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    provide { App(server.methods, server.router, jobs, orders, desk, change) } { rpcbin.serve_until_told(server, bus, watch) }
+}
+
+/// The server, with the one who does the jobs.
+priv fn run(server: rpcbin.Server) -> u8
+    needs { Home, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let watch = rpcbin.stop_signals()?
+    let jobs = std.sync.Mutex.new(voice.voice.Jobs.new())
+    let orders = std.sync.Channel.unbounded<str>()
+    let code: u8 = scope {
+        let studio = fork { voice.voice.work(jobs, orders) }
+        let code = listen(server, watch, jobs, orders)
+        orders.close()
+        std.tasks.Task.cancel(move studio)
+        code
+    }
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    std.sync.Channel.release(move orders)
+    std.sys.Signals.close(move watch) ?? ()
+    code
+}
+
+/// `--server`: serves until it is told to stop.
+priv fn serve(about: command_line.About) -> u8
+    needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    // A call that waits for its job keeps a worker: some are kept for the others.
+    let server = rpcbin.Server { path: rpcbin.socket_of(NAME), router: rpcbin.router(), service: NAME, version: VERSION, commit: about.commit_bytes(), methods: rpc_methods(NAME), carried: about.carried.clone(), workers: 48, reserve: 16 }
+    provide { Home.Is(read_facts()) } { run(server) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$NAME: $kind"); 1 } } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if on_files(args) is .Some(code) { return code }
+        // All of services/blood_voice is in this program: see gen/carried.blood.
+        let about = about(provide { Inside } { carried() })
+        if command_line.standard(about, args) is .Some(code) { return code }
+        if args == ["--server"] { provide { std.sys.Signals.Live } { serve(about) } } else { command_line.wrong_command(NAME) }
+    }
+}

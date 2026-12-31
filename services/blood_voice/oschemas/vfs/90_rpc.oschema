@@ -1,0 +1,63 @@
+# vfs: the methods
+
+# Every provider has this part.
+service Vfs {
+  version:     "0.1.0"
+  description: "List the file systems of a service, and read them"
+
+  vfs_list(after?: str) -> VfsPage
+    @readonly                              # only those this caller may see
+  vfs_get(vfs: str) -> VfsInfo
+    error: NotFound @readonly
+  dir_list(req: DirListReq) -> VfsEntries
+    error: NotFound | Forbidden @readonly
+  entry_get(req: VfsPath) -> VfsEntry
+    error: NotFound | Forbidden @readonly
+  file_read(req: FileReadReq) -> obin
+    error: NotFound | Forbidden | Changed @readonly  # shorter only at the end
+}
+
+# Feature "write".
+service VfsWrite {
+  version:     "0.1.0"
+  description: "Change a file system"
+
+  file_put(req: FilePutReq) -> VfsEntry
+    error: NotFound | Forbidden | Changed | Locked | NoSpace | NotSupported
+
+  upload_open(req: VfsChangeReq) -> VfsUpload
+    error: NotFound | Forbidden | Changed | Locked | NoSpace | NotSupported
+  upload_write(req: UploadWriteReq) -> VfsUpload
+    error: NotFound | NoSpace              # any order
+  upload_commit(req: UploadCommitReq) -> VfsEntry
+    error: NotFound | Forbidden | Changed | Locked | NoSpace  # all or nothing; checks again
+  upload_abort(upload: str) -> bool
+
+  dir_create(req: VfsPath) -> VfsEntry
+    error: NotFound | Forbidden | Changed | NotSupported
+  path_move(req: VfsMoveReq) -> VfsEntry
+    error: NotFound | Forbidden | Changed | Locked | NotSupported
+  path_copy(req: VfsMoveReq) -> VfsEntry
+    error: NotFound | Forbidden | Changed | Locked | NoSpace | NotSupported
+  path_delete(req: VfsChangeReq) -> bool
+    error: NotFound | Forbidden | Changed | Locked  # dir: with all in it
+
+  lock_take(req: LockTakeReq) -> VfsLock
+    error: NotFound | Forbidden | Locked
+  lock_renew(req: LockRenewReq) -> VfsLock
+    error: NotFound
+  lock_release(lock: str) -> bool
+}
+
+# Features "blocks" and "changes".
+service VfsSync {
+  version:     "0.1.0"
+  description: "Move only what is new"
+
+  file_blocks(req: FileBlocksReq) -> VfsFileBlocks
+    error: NotFound | Forbidden | Changed | NotSupported @readonly
+  upload_blocks(req: UploadBlocksReq) -> [VfsBlock]
+    error: NotFound | NotSupported         # those to send with upload_write
+  change_list(req: ChangeListReq) -> VfsChanges
+    error: NotFound | NotSupported @readonly
+}

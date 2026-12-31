@@ -6,6 +6,7 @@ Blood Voice verifies every layer — math kernels, model parsing, live UI state 
 
 ```bash
 make test             # unit, model, and window harness tests (needs: make models samples)
+make run && make test-integration   # the installed service, through hero_router
 make compare-setup    # once: builds tinyasr in Rust and fetches real-voice datasets (100 MB)
 make compare          # runs full referee comparison and updates Results (~5 minutes)
 make compare PART="words names"   # subset: words greedy long names language paragraphs speed

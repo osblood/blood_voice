@@ -16,5 +16,10 @@ __pycache__/
 /lib/*
 # Our own: lib.own names them.
 !/lib/asr/
+!/lib/engine/
 !/lib/mic/
 !/lib/tts/
+
+# `make gen` writes these from the schemas, and `make` writes the commit in the stamp
+gen/
+/server/stamp.blood

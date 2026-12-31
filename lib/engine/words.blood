@@ -1,0 +1,70 @@
+/// What a window, a command line and a server do alike with the words.
+namespace engine
+
+/// The languages that one can choose, and that it can find out.
+pub const LANGS: [(str, str); 5] = [("en", "English"), ("nl", "Nederlands"), ("es", "Español"), ("it", "Italiano"), ("pt", "Português")]
+
+/// The others that it writes. It cannot find these out, so a window does not offer them.
+pub const MORE: [(str, str); 6] = [("sv", "Svenska"), ("da", "Dansk"), ("no-Bokmål", "Norsk bokmål"), ("no-Nynorsk", "Norsk nynorsk"), ("is", "Íslenska"), ("af", "Afrikaans")]
+
+/// It must be more sure than this to take another language than the chosen one.
+pub const SURE: f32 = 0.5
+
+/// A paragraph, and when it was said (s).
+pub struct Line { pub text: str, pub start: f64, pub end: f64 }
+
+pub fn since(start: u64) -> u64 { std.perf.now_ns() - start }
+
+pub fn text_of(ws: Vec<asr.Word>) -> str {
+    let out = ""
+    for w in ws {
+        if out != "" { out.push(" ") }
+        out.push(w.text)
+    }
+    out
+}
+
+/// The names in a text with commas or line ends between them.
+pub fn names_in(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(s, ",") {
+        for name in std.text.split(part, "\n") { if std.text.trim(name) != "" { out.push(std.text.trim(name)) } }
+    }
+    out
+}
+
+/// The text in paragraphs.
+pub fn in_lines(p: asr.Paragraphs, ws: Vec<asr.Word>, lang: str) -> Vec<Line> needs { std.tasks.Tasks } {
+    let texts: Vec<str> = []
+    for w in ws { texts.push(w.text.clone()) }
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    let ends: Vec<u64> = []
+    for b in p.breaks(texts, lang) { ends.push(b.word) }
+    ends.push(ws.len())
+    for to in ends {
+        if to > from { out.push(Line { text: text_of(ws.slice(from, to)), start: ws[from].start, end: ws[to - 1].end }) }
+        from = to
+    }
+    out
+}
+
+/// All of it as one text, with an empty line between the paragraphs.
+pub fn whole(lines: Vec<Line>) -> str {
+    let out = ""
+    for l in lines {
+        if out != "" { out.push("\n\n") }
+        out.push(l.text)
+    }
+    out
+}
+
+/// The sound with which a language is found: the first minute.
+pub fn first_minute(sound: Vec<f32>) -> u64 { std.num.min(sound.len(), 60 * asr.RATE) }
+
+/// The code of each language that it can find out.
+pub fn codes() -> Vec<str> {
+    let all: Vec<str> = []
+    for (code, _) in LANGS { all.push(code.clone()) }
+    all
+}

@@ -1,0 +1,83 @@
+# vfs: what the methods take. Paths are relative to the root: "a/b.txt"; ""=root; never "..", never a leading "/"
+
+VfsPath = {
+  vfs:  str @nonblank          # VfsInfo.id
+  path: str                    # ""=root
+}
+
+DirListReq = {
+  vfs:    str @nonblank
+  path:   str                  # ""=root
+  after?: str
+}
+
+FileReadReq = {
+  vfs:    str @nonblank
+  path:   str @nonblank
+  etag:   str @nonblank        # version being read; another one now: Changed
+  offset: u64
+  size:   u32                  # max 1000000
+}
+
+FilePutReq = {
+  vfs:   str @nonblank
+  path:  str @nonblank
+  data:  obin                  # whole file, max 1000000 bytes
+  check: VfsCheck
+}
+
+# Open an upload, or delete a path
+VfsChangeReq = {
+  vfs:   str @nonblank
+  path:  str @nonblank
+  check: VfsCheck
+}
+
+UploadWriteReq = {
+  upload: str @nonblank
+  offset: u64
+  data:   obin                 # max 1000000 bytes
+}
+
+UploadCommitReq = {
+  upload: str @nonblank
+  size:   u64                  # of the whole file
+}
+
+UploadBlocksReq = {
+  upload: str @nonblank
+  offset: u64                  # of the first block
+  blocks: [VfsBlock]           # max 10000
+}
+
+# Move or copy, in one file system
+VfsMoveReq = {
+  vfs:     str @nonblank
+  from:    str @nonblank
+  to:      str @nonblank
+  replace: bool
+  check:   VfsCheck            # of `from`
+}
+
+LockTakeReq = {
+  vfs:     str @nonblank
+  path:    str @nonblank
+  seconds: u32
+}
+
+LockRenewReq = {
+  lock:    str @nonblank
+  seconds: u32
+}
+
+FileBlocksReq = {
+  vfs:    str @nonblank
+  path:   str @nonblank
+  etag:   str @nonblank
+  offset: u64
+}
+
+ChangeListReq = {
+  vfs:    str @nonblank
+  since?: str                  # VfsChanges.mark; ?=only a mark, no items
+}

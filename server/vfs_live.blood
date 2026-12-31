@@ -1,0 +1,173 @@
+/// What the domain `vfs` does: the shared interface of a Hero for files, here for recordings, texts and speech.
+/// hero_router shows it as WebDAV. This file is ours: `oschema` made it once, and never writes it again.
+namespace voice.vfs
+
+/// Which errors a method declares, in the order of the schema: the place in it is the code.
+priv const READS: [drive.Why; 2] = [.NotFound, .Forbidden]
+priv const VERSION: [drive.Why; 3] = [.NotFound, .Forbidden, .Changed]
+priv const PUTS: [drive.Why; 6] = [.NotFound, .Forbidden, .Changed, .Locked, .NoSpace, .NotSupported]
+priv const PARTS: [drive.Why; 2] = [.NotFound, .NoSpace]
+priv const MAKES: [drive.Why; 4] = [.NotFound, .Forbidden, .Changed, .NotSupported]
+priv const MOVES: [drive.Why; 5] = [.NotFound, .Forbidden, .Changed, .Locked, .NotSupported]
+priv const LOCKS: [drive.Why; 3] = [.NotFound, .Forbidden, .Locked]
+priv const ABSENT: [drive.Why; 2] = [.NotFound, .NotSupported]
+priv const SYNC: [drive.Why; 4] = [.NotFound, .Forbidden, .Changed, .NotSupported]
+
+@derive(std.Json)
+priv struct Told { priv message: str, priv etag: Option<str> = .None, priv holder: Option<str> = .None }
+@derive(std.Json)
+priv struct Data { priv error: Told }
+
+/// The declared error of a method. One that it does not declare goes as a fault of this program, with its text.
+pub fn fault(t: drive.Trouble, declared: [drive.Why]) -> rpcbin.Fault {
+    for i in 0..declared.len() { if declared[i] == t.why { return rpcbin.declared(i, t.text, .Some(std.json.encode(Data { error: Told { message: t.text.clone(), etag: t.etag.clone(), holder: if t.why == .Locked { .Some(t.holder.clone()) } else { .None } } }))) } }
+    voice.broken(t.text)
+}
+
+/// Whose upload or lock it is: the user and their router, not the session. So an upload goes on in a new session.
+priv fn owner() -> str needs { rpcbin.Caller } {
+    let w = rpcbin.Caller.who()
+    if w.box { "box" } else { "${w.user_key ?? ""}@${w.router_key ?? ""}" }
+}
+
+priv fn entry(i: drive.Item) -> VfsEntry { VfsEntry { name: i.name.clone(), kind: if i.dir { .Dir } else { .File }, size: i.size, etag: i.etag.clone(), modified: rpcbin.Time { secs: i.secs }, writable: true } }
+
+/// By its name in the drive: the top of one has none, and on the disk it is the folder of its owner.
+priv fn top_entry(at: drive.Spot, path: str) -> VfsEntry needs { std.sys.Fs } fails { drive.Trouble } { VfsEntry { name: drive.name_of(path), ..entry(drive.item(at)?) } }
+
+priv fn check(c: VfsCheck) -> drive.Check { drive.Check { etag: c.etag.clone(), absent: c.absent, lock: c.lock.clone() } }
+
+priv fn shown(id: str, u: drive.Upload) -> VfsUpload { VfsUpload { id: id.clone(), path: u.path.clone(), received: u.received(), ends_at: rpcbin.Time { secs: u.ends_at } } }
+
+priv fn new_id() -> str needs { std.sys.Random } fails { drive.Trouble } { voice.new_id() ?? fail drive.trouble(.Other, "this machine gives no random numbers") }
+
+/// The file of an upload. It is in a folder of its own, so that no drive shows it. What earlier uploads left is removed
+/// first.
+priv fn temp_of(id: str) -> str needs { drive.Desks, voice.Home, std.sys.Clock, std.sys.Fs } fails { drive.Trouble } {
+    let dir = voice.Home.facts().temp
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail drive.trouble(.Other, "$dir cannot be made") }
+    let now = voice.now_secs()
+    for old in drive.Desks.tidy(now) { std.sys.Fs.remove(old) ?? () }
+    drive.sweep(dir, now - drive.UPLOAD_SECS)
+    "$dir/${drive.OURS}$id"
+}
+
+priv fn too_long(n: u64) fails { drive.Trouble } { if n > drive.MOST_BYTES { fail drive.trouble(.Other, "more than ${drive.MOST_BYTES} bytes in one call") } }
+
+priv fn put(req: FilePutReq) -> VfsEntry needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { drive.Trouble } {
+    too_long(req.data.bytes.len())?
+    let at = find(req.vfs, req.path)?
+    drive.may_put(at, check(req.check))?
+    let temp = temp_of(new_id()?)?
+    let r = try {
+        drive.begin(temp, at)?
+        drive.write_part(temp, 0, req.data.bytes)?
+        drive.Desks.put(at, ONE, at.path, temp, check(req.check), voice.now_secs())?
+    }
+    if r is .Err(_) { std.sys.Fs.remove(temp) ?? () }
+    entry(r?)
+}
+
+priv fn begin(req: VfsChangeReq, who: str) -> VfsUpload needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { drive.Trouble } {
+    let at = find(req.vfs, req.path)?
+    let now = voice.now_secs()
+    drive.Desks.free(ONE, at.path, req.check.lock, now)?
+    drive.may_put(at, check(req.check))?
+    let id = new_id()?
+    let temp = temp_of(id)?
+    drive.begin(temp, at)?
+    drive.Desks.open(id, drive.Upload { drive: req.vfs.clone(), path: req.path.clone(), owner: who.clone(), check: check(req.check), temp }, now)
+    shown(id, drive.Desks.upload(id, who, now)?)
+}
+
+priv fn wrote(req: UploadWriteReq, who: str) -> drive.Upload needs { drive.Desks, std.sys.Clock, std.sys.Fs } fails { drive.Trouble } {
+    too_long(req.data.bytes.len())?
+    let now = voice.now_secs()
+    let u = drive.Desks.upload(req.upload, who, now)?
+    if req.offset > 1 << 50 { fail drive.trouble(.NoSpace, "that is too large") }
+    drive.write_part(u.temp, req.offset, req.data.bytes)?
+    drive.Desks.wrote(req.upload, req.offset, req.offset + req.data.bytes.len(), now)?
+}
+
+priv fn commit(req: UploadCommitReq, who: str) -> VfsEntry needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs } fails { drive.Trouble } {
+    let now = voice.now_secs()
+    let u = drive.Desks.upload(req.upload, who, now)?
+    if !u.whole(req.size) { fail drive.trouble(.Other, "the upload has ${u.received()} bytes and is not the whole file of ${req.size}") }
+    let at = find(u.drive, u.path)?
+    let done = drive.Desks.put(at, ONE, at.path, u.temp, u.check, now)?
+    drive.Desks.close(req.upload)
+    entry(done)
+}
+
+priv fn carry(how: drive.How, req: VfsMoveReq) -> VfsEntry needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { drive.Trouble } {
+    let (a, b) = (find(req.vfs, req.r#from)?, find(req.vfs, req.to)?)
+    let paths = (a.path.clone(), b.path.clone())
+    entry(drive.Desks.carry(how, a, b, ONE, paths, req.replace, check(req.check), new_id()?, voice.now_secs())?)
+}
+
+priv fn make(req: VfsPath) -> VfsEntry needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Fs } fails { drive.Trouble } { entry(drive.Desks.make_dir(find(req.vfs, req.path)?)?) }
+
+priv fn delete(req: VfsChangeReq) needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs } fails { drive.Trouble } {
+    if req.path == "" { fail drive.trouble(.Forbidden, "a drive itself cannot be deleted") }
+    let at = find(req.vfs, req.path)?
+    drive.Desks.delete(at, ONE, at.path, check(req.check), voice.now_secs())?
+}
+
+priv fn listed(req: DirListReq) -> VfsEntries needs { voice.Home, rpcbin.Caller, std.sys.Fs } fails { drive.Trouble } {
+    let (items, next) = drive.list(find(req.vfs, req.path)?, req.after ?? "")?
+    VfsEntries { items: [entry(i) for i in items], next }
+}
+
+/// A lock shows the path in the drive of who holds it.
+priv fn held(h: drive.Held) -> VfsLock needs { rpcbin.Caller } {
+    let mine = "${voice.owner_of(rpcbin.Caller.who())}/"
+    VfsLock { id: h.id.clone(), path: std.text.strip_prefix(h.path, mine) ?? h.path, holder: h.holder.clone(), ends_at: rpcbin.Time { secs: h.ends_at } }
+}
+
+priv fn lock(req: LockTakeReq) -> drive.Held needs { drive.Desks, voice.Home, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { drive.Trouble } {
+    let at = find(req.vfs, req.path)?
+    drive.Desks.lock(new_id()?, ONE, at.path, req.seconds.to_u64(), owner(), voice.now_secs())?
+}
+
+pub layer VfsApi.Live: VfsApi needs { drive.Desks, rpcbin.Caller, voice.Home, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn vfs_list(after: std.Option<str>) -> VfsPage fails { rpcbin.Fault } { let from_ = after ?? ""; VfsPage { items: [d.clone() for d in drives() if d.id > from_] } }
+    fn vfs_get(vfs: str) -> VfsInfo fails { rpcbin.Fault } {
+        for d in drives() { if d.id == vfs { return d.clone() } }
+        fail fault(drive.trouble(.NotFound, "there is no drive '$vfs'"), READS)
+    }
+    fn dir_list(req: DirListReq) -> VfsEntries fails { rpcbin.Fault } { listed(req) catch { t => fail fault(t, READS) } }
+    fn entry_get(req: VfsPath) -> VfsEntry fails { rpcbin.Fault } {
+        let at = find(req.vfs, req.path) catch { t => fail fault(t, READS) }
+        top_entry(at, req.path) catch { t => fail fault(t, READS) }
+    }
+    fn file_read(req: FileReadReq) -> rpcbin.Bin fails { rpcbin.Fault } {
+        let at = find(req.vfs, req.path) catch { t => fail fault(t, VERSION) }
+        rpcbin.Bin { bytes: drive.read(at, req.etag, req.offset, req.size.to_u64()) catch { t => fail fault(t, VERSION) } }
+    }
+    fn file_put(req: FilePutReq) -> VfsEntry fails { rpcbin.Fault } { put(req) catch { t => fail fault(t, PUTS) } }
+    fn upload_open(req: VfsChangeReq) -> VfsUpload fails { rpcbin.Fault } { begin(req, owner()) catch { t => fail fault(t, PUTS) } }
+    fn upload_write(req: UploadWriteReq) -> VfsUpload fails { rpcbin.Fault } {
+        shown(req.upload, wrote(req, owner()) catch { t => fail fault(t, PARTS) })
+    }
+    fn upload_commit(req: UploadCommitReq) -> VfsEntry fails { rpcbin.Fault } { commit(req, owner()) catch { t => fail fault(t, PUTS[0..5]) } }
+    fn upload_abort(upload: str) -> bool fails { rpcbin.Fault } {
+        let .Ok(u) = try drive.Desks.upload(upload, owner(), voice.now_secs()) else { return false }
+        drive.Desks.close(upload)
+        std.sys.Fs.remove(u.temp) ?? ()
+        true
+    }
+    fn dir_create(req: VfsPath) -> VfsEntry fails { rpcbin.Fault } { make(req) catch { t => fail fault(t, MAKES) } }
+    fn path_move(req: VfsMoveReq) -> VfsEntry fails { rpcbin.Fault } { carry(.Move, req) catch { t => fail fault(t, MOVES) } }
+    fn path_copy(req: VfsMoveReq) -> VfsEntry fails { rpcbin.Fault } { carry(.Copy, req) catch { t => fail fault(t, PUTS) } }
+    fn path_delete(req: VfsChangeReq) -> bool fails { rpcbin.Fault } {
+        delete(req) catch { t => fail fault(t, PUTS[0..4]) }
+        true
+    }
+    fn lock_take(req: LockTakeReq) -> VfsLock fails { rpcbin.Fault } { held(lock(req) catch { t => fail fault(t, LOCKS) }) }
+    fn lock_renew(req: LockRenewReq) -> VfsLock fails { rpcbin.Fault } { held(drive.Desks.renew(req.lock, req.seconds.to_u64(), owner(), voice.now_secs()) catch { t => fail fault(t, READS) }) }
+    fn lock_release(lock: str) -> bool fails { rpcbin.Fault } { drive.Desks.unlock(lock, owner()) }
+    // The features `blocks` and `changes` are not offered: `vfs_list` says so, and so do these.
+    fn file_blocks(req: FileBlocksReq) -> VfsFileBlocks fails { rpcbin.Fault } { fail fault(drive.trouble(.NotSupported, "no blocks here"), SYNC) }
+    fn upload_blocks(req: UploadBlocksReq) -> std.Vec<VfsBlock> fails { rpcbin.Fault } { fail fault(drive.trouble(.NotSupported, "no blocks here"), ABSENT) }
+    fn change_list(req: ChangeListReq) -> VfsChanges fails { rpcbin.Fault } { fail fault(drive.trouble(.NotSupported, "no list of changes here"), ABSENT) }
+}

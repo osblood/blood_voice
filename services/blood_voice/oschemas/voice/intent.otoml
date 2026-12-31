@@ -1,0 +1,82 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "blood_voice"
+domain  = "voice"
+summary = "Speech to text and text to speech on this machine, as jobs"
+
+purposes = [
+  "write out what is said in this recording",
+  "transcribe a WAV file in Dutch",
+  "turn this text into speech",
+  "read this paragraph aloud and give me the sound file",
+  "which language is spoken in this recording",
+  "is my long recording written out yet",
+  "stop writing out that recording",
+  "transcribe an interview without sending it to the cloud",
+]
+
+[[method]]
+name    = "transcribe"
+summary = "The words of a recording, in paragraphs with times"
+purposes = [
+  "write out what is said in this recording",
+  "transcribe recordings/talk.wav in Dutch",
+  "make a text of this meeting, with the names spelled right",
+]
+
+[[method]]
+name    = "speak"
+summary = "An English text as a WAV file"
+purposes = [
+  "turn this text into speech",
+  "read this paragraph aloud and give me the sound file",
+]
+
+[[method]]
+name    = "detect"
+summary = "Which language is spoken"
+purposes = [
+  "which language is spoken in this recording",
+  "is this recording Dutch or English",
+]
+
+[[method]]
+name    = "job_get"
+summary = "How far a job is, and what it made"
+purposes = [
+  "is my long recording written out yet",
+  "give me the text of that job",
+]
+
+[[method]]
+name    = "job_list"
+summary = "Your jobs, newest first"
+purposes = [
+  "what did I have written out today",
+  "which recordings are still waiting",
+]
+
+[[method]]
+name    = "job_cancel"
+summary = "Stops a job"
+purposes = [
+  "stop writing out that recording",
+  "cancel the job that is waiting",
+]
+
+[[method]]
+name    = "language_list"
+summary = "The languages it knows"
+purposes = [
+  "which languages can it write out",
+  "can it transcribe Spanish",
+]
+
+[[method]]
+name    = "voice_list"
+summary = "The voices that can speak"
+purposes = [
+  "which voices can read a text",
+  "can this machine speak",
+]

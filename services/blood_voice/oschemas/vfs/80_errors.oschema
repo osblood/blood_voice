@@ -1,0 +1,30 @@
+# vfs: errors
+
+# Not there, or not visible to this caller.
+NotFound = {
+  message: str
+}
+
+Forbidden = {
+  message: str
+}
+
+# Another version, or something is there already.
+Changed = {
+  message: str
+  etag?:   str                 # version there now
+}
+
+Locked = {
+  message: str
+  holder:  str
+}
+
+NoSpace = {
+  message: str
+}
+
+# Name, size or feature this file system does not take.
+NotSupported = {
+  message: str
+}

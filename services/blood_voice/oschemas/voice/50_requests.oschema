@@ -1,0 +1,34 @@
+# blood_voice.voice: what the methods take. Sound is a WAV file, of any sample rate
+
+# Either `data`, or `path` for what stands in the domain vfs already (upload_open for a long one)
+TranscribeReq = {
+  data?:    obin               # the whole WAV file
+  vfs?:     str                # ?="voice"
+  path?:    str                # such as recordings/talk.wav
+  lang:     str @nonblank      # language that is spoken, of language_list
+  detect:   bool               # true=find out the language first; `lang` when it is not sure
+  names:    [str]              # names to expect, so that they are written right
+  name?:    str                # of the text file, without .txt; ?=date and time
+  wait_ms?: u32                # answer when it is done, or after this time; 0=at once; max 30000; ?=20000
+}
+
+SpeakReq = {
+  text:         str @nonblank  # English, max 20000 bytes
+  voice?:       str            # of voice_list; ?=default
+  temperature?: f32            # 0 to 2, how lively
+  seed?:        u64            # the same seed gives the same sound
+  name?:        str            # of the sound file, without .wav; ?=date and time
+  wait_ms?:     u32            # as in TranscribeReq
+}
+
+DetectReq = {
+  data?:    obin
+  vfs?:     str
+  path?:    str
+  wait_ms?: u32
+}
+
+JobGetReq = {
+  id:       str @nonblank
+  wait_ms?: u32                # wait while it is not done, max 30000; ?=0
+}

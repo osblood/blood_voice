@@ -1,0 +1,99 @@
+/// The rules of the service: whose files and jobs are whose. The work with the real models is in integration_test/.
+namespace voice
+
+const HOME_: Facts = Facts { files: "/v/files", temp: "/v/uploads", models: "/v/models", speaker: "/v/models/speaker" }
+
+fn person(key: str) -> rpcbin.SessionInfo { rpcbin.SessionInfo { rpc_session: rpcbin.Bin { bytes: [1] }, user_key: .Some(key.clone()), ends_at: rpcbin.Time { secs: 0 } } }
+fn box() -> rpcbin.SessionInfo { rpcbin.SessionInfo { rpc_session: rpcbin.Bin { bytes: [1] }, box: true, ends_at: rpcbin.Time { secs: 0 } } }
+
+fn put_as(who: rpcbin.SessionInfo, vfs: str, path: str, text: str) -> str needs { drive.Desks, Home, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    provide { rpcbin.Caller.Is(who) } { provide { voice.vfs.VfsApi.Live } { voice.vfs.VfsApi.file_put(voice.vfs.FilePutReq { vfs: vfs.clone(), path: path.clone(), data: rpcbin.Bin { bytes: std.bytes.of_str(text) }, check: voice.vfs.VfsCheck {} })?.etag } }
+}
+
+fn read_as(who: rpcbin.SessionInfo, vfs: str, path: str) -> str needs { drive.Desks, Home, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    provide { rpcbin.Caller.Is(who) } { provide { voice.vfs.VfsApi.Live } {
+        let e = voice.vfs.VfsApi.entry_get(voice.vfs.VfsPath { vfs: vfs.clone(), path: path.clone() })?
+        let b = voice.vfs.VfsApi.file_read(voice.vfs.FileReadReq { vfs: vfs.clone(), path: path.clone(), etag: e.etag, offset: 0, size: 1000 })?.bytes
+        std.text.from_utf8_lossy(b.view_of())
+    } }
+}
+
+fn drives_of(who: rpcbin.SessionInfo) -> Vec<str> needs { drive.Desks, Home, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    provide { rpcbin.Caller.Is(who) } { provide { voice.vfs.VfsApi.Live } { [d.id.clone() for d in voice.vfs.VfsApi.vfs_list(.None)?.items] } }
+}
+
+fn code_of<T>(r: Result<T, rpcbin.Fault>) -> i64 { if r is .Err(f) { f.code } else { 0 } }
+
+fn people(desk: std.sync.Mutex<drive.Desk>, change: std.sync.Mutex<u64>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    provide { Home.Is(HOME_), drive.Desks.Of(desk, change) } {
+        let (ada, bob) = (person("aa11"), person("bb22"))
+        let _ = put_as(ada, "voice", "recordings/a.txt", "of Ada")?
+        assert read_as(ada, "voice", "recordings/a.txt")? == "of Ada"
+        // Another person has the same names, and finds nothing.
+        assert code_of(try read_as(bob, "voice", "recordings/a.txt")) == -32000
+        assert code_of(try read_as(bob, "everyone", "user_aa11/recordings/a.txt")) == -32000
+        assert code_of(try put_as(bob, "everyone", "user_aa11/recordings/a.txt", "x")) == -32000
+        // Nor by a way around.
+        for p in ["../user_aa11/recordings/a.txt", "recordings/../../user_aa11/recordings/a.txt", "/v/files/user_aa11/recordings/a.txt"] { assert (try read_as(bob, "voice", p)).is_err() }
+        // This Hero itself sees all.
+        assert read_as(box(), "everyone", "user_aa11/recordings/a.txt")? == "of Ada"
+        assert drives_of(box())? == ["everyone", "voice"].to_vec()
+        assert drives_of(bob)? == ["voice"].to_vec()
+    }
+}
+
+test "each person has their own files, and only this Hero sees all" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let desk = std.sync.Mutex.new(drive.Desk.new())
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        let change: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+        defer { let _ = std.sync.Mutex.into_inner(move change) }
+        people(desk, change)?
+    }
+}
+
+test "the folder of a caller" {
+    assert owner_of(box()) == "hero"
+    assert owner_of(rpcbin.SessionInfo { admin: true, ..person("aa11") }) == "hero"
+    assert owner_of(person("aa11")) == "user_aa11"
+    // A key can never be a way out of the folder, nor the folder of another.
+    assert owner_of(person("../hero")) == "user_x2e2e2f6865726f"
+    assert owner_of(person("AA11")) == "user_x41413131"
+}
+
+fn job(id: str, owner: str) -> voice.voice.Work { voice.voice.Work { id: id.clone(), kind: .Speak, owner: owner.clone(), text: "hello" } }
+
+test "a job is only for who asked for it, and a cancelled one never begins" {
+    let j = voice.voice.Jobs.new()
+    assert j.add(job("1", "a"), 5)
+    assert j.add(job("2", "b"), 6)
+    assert j.get("1", "b") is .None
+    assert j.cancel("1", "b") is .None
+    assert j.list("a").len() == 1
+    assert j.cancel("1", "a") is .Some(_)
+    assert j.is_over("1")
+    assert j.begin("1") is .None
+    // One that runs is told to stop, and ends as cancelled.
+    let .Some(w) = j.begin("2") else { assert false; return }
+    assert w.text == "hello"
+    let _ = j.cancel("2", "b")
+    assert !j.is_over("2")
+    let .Some(now) = j.get("2", "b") else { return }
+    assert !j.tell(voice.voice.VoiceJob { state: .Done, ..now })
+    assert (if j.get("2", "b") is .Some(k) { k.state == .Cancelled } else { false })
+}
+
+test "there is an end to how many jobs wait, and old ones are forgotten" {
+    let j = voice.voice.Jobs.new()
+    for i in 0..voice.voice.MOST_OPEN { assert j.add(job("$i", "a"), 0) }
+    assert !j.add(job("more", "a"), 0)
+    for i in 0..voice.voice.MOST_OPEN { let _ = j.cancel("$i", "a") }
+    for i in 0..voice.voice.MOST_KEPT { assert j.add(job("n$i", "a"), 0); let _ = j.cancel("n$i", "a") }
+    assert j.list("a").len() == voice.voice.MOST_KEPT
+    assert j.get("0", "a") is .None
+}
+
+test "only what waits for a job may keep the workers" {
+    for m in ["blood_voice/voice/transcribe", "blood_voice/voice/speak", "blood_voice/voice/job_get"] { assert waits(m) }
+    for m in ["blood_voice/vfs/file_read", "blood_voice/voice/job_list"] { assert !waits(m) }
+}

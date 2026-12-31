@@ -1,66 +1,119 @@
-.DEFAULT_GOAL := build
-export PATH := $(HOME)/.local/blood:$(PATH)
+# Standard Makefile for a Hero service in Blood, version 7. `make` shows what it can do.
+#
+# This file is THE SAME in every Blood repo: do not change it here. What is special for this repo
+# goes in repo.mk. Source: skill blood_makefile, blood_skills. The targets have the names of the
+# Hero one (skill one_binary_makefile); that one builds with lab and cargo, which cannot build Blood.
+
+.DEFAULT_GOAL := help
+-include repo.mk
+# The shared libraries, from ../blood_lib into lib/: libs, libs-check, libs-pushed (skill blood_lib).
 include lib.mk
 
-BIN    := $(or $(PATH_BIN),$(HOME)/hero/bin)
-MODELS := $(HOME)/hero/var/voice
-FROM   := https://raw.githubusercontent.com/dkaraush/tinyasr/main/models
-TTS_FROM := https://huggingface.co/gradium/phonon-31m-en/resolve/main
-TTS_DIR  := $(MODELS)/phonon-31m-en
+# --- what this repo is (repo.mk may set these) -------------------------------
+# NAME: the service. PKG: its Blood package. DIR: the folder of that package.
+# CONTRACT: the folder in services/, when the service has the contract of a Rust one with another name.
+NAME     ?= $(notdir $(patsubst %/,%,$(firstword $(wildcard services/*/))))
+DIR      ?= server
+PKG      ?= $(shell sed -n 's/^ *name: "\([^"]*\)".*/\1/p' $(DIR)/package.blood | head -1)
+ROOT     ?= $(PKG)
+CONTRACT ?= $(NAME)
+SCHEMAS  ?= services/$(CONTRACT)/oschemas
+INTEGRATION_CMD ?= $(if $(wildcard integration_test/run.sh),integration_test/run.sh,echo "$(NAME) has no integration_test/run.sh")
+COMPAT_CMD      ?= $(if $(wildcard compatibility_test/run.sh),compatibility_test/run.sh,echo "$(NAME) has no compatibility_test/run.sh")
 
-.PHONY: build check test models models-tts install push help
-build: libs ## The programs, in target/hvoice and target/htts
-	@[ -e package.lock ] || blood pkg lock
+# --- what the caller may choose ----------------------------------------------
+FILTER ?=
+LINES  ?= 100
+M      ?=
+
+# With $(BLOOD), its full path: the make of macOS (3.81) looks for a plain name in the PATH it began with.
+BLOOD   ?= $(or $(shell command -v blood),$(HOME)/.local/blood/blood)
+export PATH := $(dir $(BLOOD)):$(PATH)
+ifeq ($(shell command -v clang >/dev/null 2>&1 || echo no),no)
+  ifneq ($(wildcard $(HOME)/.local/blood-ui/bin/ui-clang),)
+    export BLOOD_CC ?= $(HOME)/.local/blood-ui/bin/ui-clang
+  endif
+endif
+BIN     := $(or $(PATH_BIN),$(HOME)/hero/bin)
+OSCHEMA_REPO ?= $(HOME)/hero/code/blood_oschema
+OSCHEMA := $(OSCHEMA_REPO)/target/bin/oschema
+# The commit goes in only when all is committed: another name would be a lie.
+COMMIT  := $(shell [ -z "$$(git status --porcelain 2>/dev/null)" ] && git rev-parse HEAD 2>/dev/null)
+
+.PHONY: help gen gen-check stamp build release install lint check test test-integration \
+        test-compat test-all run run-fg start stop restart status logs info push
+
+help: ## Show this list
+	@echo "$(NAME): $$(sed -n 's/^description *= *"\(.*\)"/\1/p' hero_repo.toml 2>/dev/null | head -1)"
+	@awk 'BEGIN {FS = ":.*## "} \
+	  /^##@ / {printf "\n%s\n", substr($$0, 5)} \
+	  /^[a-z][a-z0-9-]*:.*## / {printf "  make %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@echo ""
+	@echo "Options: FILTER=<test>  LINES=<n>  M='<message>'"
+
+##@ Build
+gen: libs stamp ## Write gen/ from the oschemas; says what you have to add
+	@$(MAKE) --no-print-directory -C $(OSCHEMA_REPO) generator >/dev/null
+	@$(OSCHEMA) gen $(SCHEMAS) $(CONTRACT) $(DIR) $(PKG)
+	@# All of services/CONTRACT goes in the program, when package.blood asks for it (skill blood_one_binary).
+	@! grep -qs hero_carried $(DIR)/package.blood || $(OSCHEMA) meta services/$(CONTRACT) $(CONTRACT) $(DIR) $(PKG) "$(COMMIT)"
+
+stamp:
 	@mkdir -p target
-	@$(BLOOD_LIB)/scripts/build_window.py hvoice.main target/hvoice.new && mv -f target/hvoice.new target/hvoice
-	@blood build --release htts.main -o target/htts.new && mv -f target/htts.new target/htts
+	@printf '/// Written by make: empty when something was not committed.\nnamespace $(PKG)\n\npub const COMMIT: str = "$(COMMIT)"\n' > target/stamp.new
+	@cmp -s target/stamp.new $(DIR)/stamp.blood || cp target/stamp.new $(DIR)/stamp.blood
 
-check: libs ## Types, style and tests
-	@blood --all-errors check && blood lint asr && blood lint mic && blood lint tts && blood lint htts && blood lint hvoice && $(MAKE) --no-print-directory test
+build: gen ## The one binary, for debug: builds fast
+	@$(BLOOD) build --dev $(ROOT).main -o target/$(NAME)
 
-test: libs ## The tests. Those of the model need `make models` and `make samples`
-	@blood test --release asr && blood test --release mic && blood test --release tts && \
-	if [ "$$(uname -s)" = Darwin ]; then blood test --release hvoice; \
-	else $(MAKE) --no-print-directory build && \
-	  (cd "target/window-$$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)" && blood test --release \
-	    "hvoice.Speak asks for the language that was chosen, and Stop ends it" \
-	    "hvoice.words come in, and Clear takes them away" \
-	    "hvoice.a problem is shown, and it is ready again" \
-	    "hvoice.the language stays the chosen one, unless one asks to find it out" \
-	    "hvoice.a cut-off model is refused at every length" \
-	    "hvoice.a new subject is a new paragraph, and a short text is one"); fi
+release: gen ## The one binary, optimized
+	@$(BLOOD) build $(ROOT).main -o target/$(NAME)
 
-models: ## The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and the small ones: speech, language, paragraphs (77 MB)
-	@mkdir -p $(MODELS)
-	@cd $(MODELS) && for f in en-es-it-pt.tzf.gz nl-sv-no-da-is-af.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz; do \
-	    [ -s $$f ] || { curl -fL --retry 3 -o $$f.part $(FROM)/$$f && gzip -t < $$f.part && mv $$f.part $$f; } || exit 1; done
-	@ls -l $(MODELS)
+install: release ## Build and put it in ~/hero/bin
+	@# A new file, then a rename: macOS stops a program whose file is written over while it runs.
+	@mkdir -p $(BIN) && cp target/$(NAME) $(BIN)/$(NAME).new && mv -f $(BIN)/$(NAME).new $(BIN)/$(NAME)
 
-models-tts: ## The Phonon 31M English Q8_0 TTS model, default voice, and tokenizer (~65 MB, Apache-2.0)
-	@mkdir -p $(TTS_DIR)
-	@cd $(TTS_DIR) && for f in config.json tokenizer.json default-voice.safetensors model.q8.gguf; do \
-	    [ -s $$f ] || { curl -fL --retry 3 -o $$f.part $(TTS_FROM)/$$f && mv $$f.part $$f; } || exit 1; done
-	@ls -lh $(TTS_DIR)
+##@ Check and test
+gen-check: libs ## Fails when gen/ or lib/ is not what it was made from
+	@$(OSCHEMA) check $(SCHEMAS) $(CONTRACT) $(DIR) $(PKG)
+	@$(MAKE) --no-print-directory libs-check
 
-install: build ## Put hvoice and htts in ~/hero/bin
-	@mkdir -p $(BIN) && cp target/hvoice $(BIN)/hvoice.new && mv -f $(BIN)/hvoice.new $(BIN)/hvoice && \
-	cp target/htts $(BIN)/htts.new && mv -f $(BIN)/htts.new $(BIN)/htts
+lint: gen ## What the linter says of our own code
+	@out=$$(blood lint 2>&1 | grep -E "lint\[" | grep -vE "^(lib/|.*/gen/)" || true); [ -z "$$out" ] || { echo "$$out"; exit 1; }
 
-push: check libs-pushed ## make push M='why'
-	@lab repo push . -m "$(M)"
+check: gen gen-check lint test ## What must be good before a push
+	@$(BLOOD) check
 
-help: ## This list
-	@grep -hE '^[a-z-]+:.*##' Makefile lib.mk | sed 's/:.*## /\t/'
+test: gen ## Unit tests: they need no running service
+	@$(BLOOD) test $(if $(FILTER),-k "$(FILTER)")
 
-samples: ## Two short recordings for the tests, by the voices of a Mac
-	@mkdir -p $(MODELS)
-	@command -v say >/dev/null 2>&1 || { echo "make samples uses macOS 'say'; on Linux supply a 16 kHz mono WAV and run: hvoice --file sample.wav --lang en" >&2; exit 1; }
-	@say -v Samantha -o $(MODELS)/test_en.wav --data-format=LEI16@16000 "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
-	@say -v Xander -o $(MODELS)/test_nl.wav --data-format=LEI16@22050 "Goedemorgen. Vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
-.PHONY: samples compare compare-setup
+test-integration: ## Against the service that runs here (first: make run)
+	@$(INTEGRATION_CMD)
 
-compare-setup: ## Once: builds tinyasr as the referee, and fetches recordings of real people (100 MB)
-	@python3 tests/referee.py && python3 tests/get_speech.py
+test-compat: ## Blood and Rust: the same answers
+	@$(COMPAT_CMD)
 
-compare: build ## Compares with tinyasr on real voices, and writes docs/blood_voice_manual/05_results.md. PART="words names" for some
-	@python3 tests/compare.py $(PART)
+test-all: check test-integration test-compat ## All of them
+
+##@ Run
+run: install ## Build, install and restart it
+	@$(BIN)/$(NAME) --restart
+
+run-fg: ## Run the installed binary here, in the foreground (first: make stop)
+	@$(BIN)/$(NAME) --server
+
+start: ## Start it, through hero_proc
+stop: ## Stop it
+restart: ## Stop and start it
+status: ## Does it run?
+info: ## What the installed binary says it is
+start stop restart status info:
+	@$(BIN)/$(NAME) --$@
+
+logs: ## The last LINES lines
+	@$(BIN)/$(NAME) --logs -n $(LINES)
+
+##@ Repo
+push: libs ## Commit all and push this branch: make push M='why'. Push blood_lib first
+	$(if $(M),@$(MAKE) --no-print-directory libs-pushed)
+	$(if $(M),lab repo push -m "$(M)" --no-dependents,$(error say why: make push M='...'))

@@ -1,0 +1,59 @@
+/// Where this service keeps its files, and which of them are whose. Read once at the start: a task cannot read the
+/// environment.
+namespace voice
+
+pub struct Facts {
+    /// The files of everybody: a folder for each owner, with `recordings`, `texts` and `speech` in it.
+    pub files: str
+    /// Files that are not finished. On the same disk, so that a finished one takes its place at once.
+    pub temp: str
+    pub models: str
+    pub speaker: str
+}
+
+pub shareable service Home { fn facts() -> Facts }
+
+pub layer Home.Is(f: Facts): Home { fn facts() -> Facts { f.clone() } }
+
+pub fn read_facts() -> Facts needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let data = "${std.sys.Env.var("PATH_VAR") ?? "$home/hero/var"}/$NAME"
+    Facts { files: "$data/files", temp: "$data/uploads", models: engine.models_dir(), speaker: tts.resolve_tts_dir_with(home, std.sys.Env.var("HERO_VOICE_MODELS_DIR") ?? "", engine.PACKAGED_VOICE_DIR) }
+}
+
+pub const FOLDERS: [str; 3] = ["recordings", "texts", "speech"]
+
+/// The folder of this Hero itself, and of its admins.
+pub const OURS: str = "hero"
+
+/// The folder of who calls. Another person never gets the same one.
+pub fn owner_of(w: rpcbin.SessionInfo) -> str {
+    if w.box || w.admin { return OURS.clone() }
+    if w.user_key is .Some(k) { return "user_${plain(k)}" }
+    "router_${plain(w.router_key ?? "")}"
+}
+
+/// A key as the name of a folder: as it is when it has only letters and digits, and else in hex.
+fn plain(key: str) -> str {
+    let ok = key != ""
+    for b in std.bytes.of_str(key) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122)) { ok = false } }
+    if ok { return key.clone() }
+    let out = "x"
+    let b = std.bytes.of_str(key)
+    std.enc.push_hex(mut out, b, b.len())
+    out
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// An id that nobody can guess.
+pub fn new_id() -> Option<str> needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
+    let out = ""
+    std.enc.push_hex(mut out, b.view_of(), b.len())
+    .Some(out)
+}
+
+pub fn wrong(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32602, text: text.clone() } }
+pub fn broken(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: text.clone() } }
+pub fn missing(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }

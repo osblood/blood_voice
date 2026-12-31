@@ -1,13 +1,9 @@
-/// `mic`: the microphone, as 16 kHz samples (AudioToolbox on macOS, ALSA via libasound.so.2 on Linux).
+/// `mic`: the microphone, as 16 kHz samples (AudioToolbox on macOS, ALSA on Linux).
 Package {
     name: "mic"
     ffi: .Some { value: Ffi {
-        symbols: ["AudioQueue*", "memcpy", "blood_mic_*"]
+        symbols: ["AudioQueue*", "memcpy", "dlopen", "dlsym", "dlclose", "@indirect"]
         macos: Link { frameworks: ["AudioToolbox", "CoreFoundation"] }
-        linux: Link {
-            c_sources: ["mic_linux.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["dl"]
-        }
+        linux: Link { libs: ["dl"] }
     } }
 }

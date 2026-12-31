@@ -1,0 +1,155 @@
+/// The one who does the jobs, one after another. It alone has the models: they are large, and one job uses all cores.
+namespace voice.voice
+
+/// Models that nobody used for so long go out of memory.
+priv const IDLE_NS: u64 = 600_000_000_000
+
+priv struct Shelf { models: Option<asr.Models> = .None, known: str = "", par: Option<asr.Paragraphs> = .None, lid: Option<asr.Detector> = .None, speaker: Option<tts.Models> = .None }
+
+/// Until the channel closes.
+pub fn work(jobs: std.sync.Mutex<Jobs>, orders: std.sync.Channel<str>) needs { voice.Home, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let shelf = Shelf {}
+    while true {
+        let id = match orders.recv_timeout(IDLE_NS) {
+            .Ok(id) => id.clone()
+            .Err(e) => { if e is .Closed { return }; shelf = Shelf {}; continue }
+        }
+        let begun = jobs.with { mut j => j.begin(id) }
+        let .Some(w) = begun else { continue }
+        let start = std.perf.now_ns()
+        let job = VoiceJob { id: w.id.clone(), kind: w.kind, state: .Running, lang: w.lang.clone(), text: w.text.clone(), created: created_of(jobs, w) }
+        try {
+            match w.kind {
+                .Transcribe => write(mut shelf, mut job, w, jobs)?
+                .Speak => speak(mut shelf, mut job, w, jobs)?
+                .Detect => find(mut shelf, mut job, w)?
+            }
+            job.state = .Done
+        } catch {
+            asr.Bad { why } => { job.state = .Failed; job.error = .Some(why.clone()) }
+            tts.Bad { why } => { job.state = .Failed; job.error = .Some(why.clone()) }
+        }
+        job.took_ms = engine.since(start) / 1_000_000
+        let _ = jobs.with { mut j => j.tell(job) }
+    }
+}
+
+priv fn created_of(jobs: std.sync.Mutex<Jobs>, w: Work) -> rpcbin.Time { let j = jobs.with { mut j => j.get(w.id, w.owner) }; if j is .Some(j) { j.created } else { rpcbin.Time { secs: 0 } } }
+
+priv fn sound(w: Work) -> Vec<f32> needs { std.sys.Fs } fails { asr.Bad } {
+    match w.source {
+        .Bytes { data } => engine.sound_of(data, "the data")?
+        .File { path, name } => engine.sound_of(std.sys.Fs.read(path) catch { _ => fail asr.Bad { why: "Cannot read $name" } }, name)?
+        .None => fail asr.Bad { why: "There is no sound" }
+    }
+}
+
+priv fn seconds(sound: Vec<f32>) -> f64 { sound.len().to_f64() / asr.RATE.to_f64() }
+
+/// The language that is spoken, when one can be heard.
+priv fn heard(mut s: Shelf, sound: Vec<f32>) -> Option<asr.Guessed> needs { voice.Home, std.tasks.Tasks, std.sys.Fs } fails { asr.Bad } {
+    if s.lid is .None { s.lid = .Some(engine.load_detector(voice.Home.facts().models)?) }
+    let .Some(l) = s.lid else { return .None }
+    l.detect(sound[0..engine.first_minute(sound)], engine.codes())
+}
+
+priv fn find(mut s: Shelf, mut job: VoiceJob, w: Work) needs { voice.Home, std.tasks.Tasks, std.sys.Fs } fails { asr.Bad } {
+    let x = sound(w)?
+    job.seconds = seconds(x)
+    job.sure = .Some(0.0)
+    if heard(mut s, x)? is .Some(g) {
+        job.lang = g.lang.clone()
+        job.sure = .Some(g.sure)
+    }
+}
+
+priv fn write(mut s: Shelf, mut job: VoiceJob, w: Work, jobs: std.sync.Mutex<Jobs>) needs { voice.Home, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { asr.Bad } {
+    let x = sound(w)?
+    job.seconds = seconds(x)
+    if w.detect {
+        job.sure = .Some(0.0)
+        if heard(mut s, x)? is .Some(g) {
+            job.sure = .Some(g.sure)
+            if g.sure > engine.SURE { job.lang = g.lang.clone() }
+        }
+    }
+    let dir = voice.Home.facts().models
+    if s.par is .None { s.par = .Some(engine.load_paragraphs(dir)?) }
+    if engine.model_of(job.lang) != s.known {
+        s.models = .None
+        s.known = ""
+        s.models = .Some(engine.load_models(dir, job.lang)?)
+        s.known = engine.model_of(job.lang)
+    }
+    let .Some(m) = s.models else { return }
+    let .Some(p) = s.par else { return }
+    let t = asr.Transcription.new(m, job.lang)?
+    t.expect(m, w.names)
+    t.push(x)
+    t.finish()
+    let words: Vec<asr.Word> = []
+    let shown = std.perf.now_ns()
+    while t.next(m) is .Some(ws) {
+        for one in ws { words.push(one.clone()) }
+        // Who asks meanwhile sees what is there.
+        if engine.since(shown) > 300_000_000 {
+            put_lines(mut job, engine.in_lines(p, words, job.lang))
+            if !(jobs.with { mut j => j.tell(job) }) { break }
+            shown = std.perf.now_ns()
+        }
+    }
+    put_lines(mut job, engine.in_lines(p, words, job.lang))
+    if job.text != "" { keep(mut job, w, "texts", "txt", std.bytes.of_str("${job.text}\n")) catch { drive.Trouble { text, .. } => fail asr.Bad { why: text.clone() } } }
+}
+
+priv fn put_lines(mut job: VoiceJob, lines: Vec<engine.Line>) {
+    job.text = engine.whole(lines)
+    job.lines = [VoiceLine { text: l.text.clone(), start: l.start, end: l.end } for l in lines]
+}
+
+priv fn speak(mut s: Shelf, mut job: VoiceJob, w: Work, jobs: std.sync.Mutex<Jobs>) needs { voice.Home, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { tts.Bad } {
+    if s.speaker is .None { s.speaker = .Some(tts.Models.load(voice.Home.facts().speaker)?) }
+    let .Some(m) = s.speaker else { return }
+    let o = tts.Options { voice: w.voice.clone(), temperature: w.temperature }
+    if w.seed is .Some(n) { o.seed = n }
+    let pcm = tts.synthesize_with(m, w.text, o)?
+    job.seconds = pcm.len().to_f64() / m.sample_rate().to_f64()
+    if !(jobs.with { mut j => j.tell(job) }) { return }
+    let bytes = tts.encode_wav(pcm, m.sample_rate())?
+    keep(mut job, w, "speech", "wav", bytes) catch { drive.Trouble { text, .. } => fail tts.Bad { why: text.clone() } }
+}
+
+/// Puts what was made in the folder of its owner. A file that is there stays: the new one gets a number.
+priv fn keep(mut job: VoiceJob, w: Work, folder: str, ending: str, bytes: Vec<u8>) needs { voice.Home, std.sys.Fs, std.sys.Clock } fails { drive.Trouble } {
+    let f = voice.Home.facts()
+    voice.vfs.make_folders(w.owner)?
+    let name = if w.name != "" { w.name.clone() } else { stamp() }
+    let temp = "${f.temp}/${drive.OURS}${w.id}"
+    let n: u64 = 1
+    while true {
+        let path = "$folder/$name${if n == 1 { "" } else { "_$n" }}.$ending"
+        let at = drive.Spot { root: f.files.clone(), path: "${w.owner}/$path" }
+        // Each try from the start: one that was refused has taken it away.
+        std.sys.Fs.write(temp, bytes) catch { e => fail drive.trouble(.NoSpace, "$path cannot be written: ${e.kind}") }
+        match try drive.finish(at, temp, drive.Check { absent: true }) {
+            .Ok(_) => {
+                job.vfs = .Some(voice.vfs.OWN.clone())
+                job.path = .Some(path)
+                return
+            }
+            .Err(t) => {
+                std.sys.Fs.remove(temp) ?? ()
+                if t.why != .Changed || n >= 10_000 { fail t.clone() }
+            }
+        }
+        n += 1
+    }
+}
+
+/// The time of this place, such as `2026-12-31_084500`.
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let here = std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+    let all = std.time.format_datetime_utc(here)
+    "${all[0..10]}_${all[11..13]}${all[14..16]}${all[17..19]}"
+}

@@ -1,14 +1,16 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: [
-        "app",
+        "server",
+        "ui",
         "htts",
         // Our own libraries: lib.own names them, and they are in Git here.
         "lib/asr",
+        "lib/engine",
         "lib/mic",
         "lib/tts",
         // The shared ones: `make libs` brings them.
-        "lib/rpcbin", "lib/command_line", "lib/ui_debug_api", "lib/ui_debug",
+        "lib/rpcbin", "lib/command_line", "lib/drive", "lib/ui_debug_api", "lib/ui_debug",
         "lib/poraui_core", "lib/poraui_theme", "lib/poraui", "lib/poraui_scene", "lib/poraui_capture",
     ]
 }

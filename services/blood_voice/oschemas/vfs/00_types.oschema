@@ -1,0 +1,42 @@
+# vfs: types of the virtual file system interface, the same in every service
+
+VfsFeature = "write" | "blocks" | "changes"
+
+# One file system of this service. A service can have many.
+VfsInfo = {
+  id:           str @nonblank  # stable; unique in this service
+  name:         str @nonblank  # folder name in a drive; unique for this caller
+  description?: str
+  features:     [VfsFeature]   # for this caller; []=read only
+  used?:        u64            # bytes
+  free?:        u64            # bytes; ?=not known
+}
+
+VfsPage = {
+  items: [VfsInfo]
+  next?: str                   # give as `after`; ?=last page
+}
+
+VfsKind = "file" | "dir"
+
+VfsEntry = {
+  name:     str                # one name, no path; ""=root
+  kind:     VfsKind
+  size:     u64                # bytes; dir=0
+  etag:     str                # changes with the content; dir=""
+  modified: otime
+  mime?:    str
+  writable: bool               # this caller may change it
+}
+
+VfsEntries = {
+  items: [VfsEntry]            # max 1000
+  next?: str                   # give as `after`; ?=last page
+}
+
+# What a change expects to find; else Changed or Locked
+VfsCheck = {
+  etag?:   str                 # version the change was made on
+  absent:  bool                # true=only if nothing is there
+  lock?:   str                 # lock id the caller holds
+}

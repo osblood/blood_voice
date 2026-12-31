@@ -1,6 +1,6 @@
 # Command Line and Library
 
-Both `hvoice` and `htts` run cleanly in scripts, pipelines, and headless servers without opening a graphical window.
+Both `hvoice` and `htts` run cleanly in scripts, pipelines, and headless servers without a graphical window. The window is a program of its own, `hvoice_ui`.
 
 ## Transcribing a Recording (`hvoice --file`)
 
@@ -79,7 +79,7 @@ Both `hvoice` and `htts` locate models in this order:
 2. `~/hero/var/voice` (populated by `make models` and `make models-tts`).
 3. `/opt/hero-blood/share/voice` (system-packaged Blood OS voice bundle).
 
-`hvoice` also supports Hero standard flags (`--help`, `--version`, `--info`, `--debug`) and headless capture (`--list-scenes`, `--scene NAME --snap FILE.png`).
+`hvoice` also supports Hero standard flags (`--help`, `--version`, `--info`) and those of a service (`--start`, `--stop`, `--status`, `--logs`). `hvoice_ui` has `--debug`, and pictures without a screen (`--list-scenes`, `--scene NAME --snap FILE.png`).
 
 <!-- mdbooklet:avoid-break-start -->
 

@@ -1,0 +1,22 @@
+/// What the window keeps for the next time.
+namespace hvoice_ui
+
+/// Writable state directory for `language` and `names`.
+fn state_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/hero/var/voice" }
+
+/// What the window remembers for the next time: `language` and `names`.
+fn remember(dir: str, what: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.write_atomic("$dir/$what", std.bytes.of_str(text)) catch { e => std.sys.Stdio.eprintln("cannot remember the $what: ${e.kind}") }
+}
+
+/// Empty when there is none yet.
+fn remembered(dir: str, what: str) -> str needs { std.sys.Fs } {
+    let .Some(b) = (try std.sys.Fs.read("$dir/$what")).ok() else { return "" }
+    (try std.text.from_utf8_slice(b)).ok() ?? ""
+}
+
+/// The place of a language in `engine.LANGS`: the first, when it is not there.
+fn place_of(lang: str) -> u64 {
+    for i in 0..engine.LANGS.len() { if engine.LANGS[i].0 == lang { return i } }
+    0
+}

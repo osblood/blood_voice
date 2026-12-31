@@ -1,18 +1,18 @@
 /// With the real models (`make models`) and two recordings (`make samples`).
-namespace hvoice
+namespace hvoice_ui
 
 const EN: str = "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
 const NL: str = "Goedemorgen, vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
 
 fn joined(mut out: str, ws: Vec<asr.Word>) {
     if out != "" { out.push(" ") }
-    out.push(text_of(ws))
+    out.push(engine.text_of(ws))
 }
 
 fn whole(lang: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { asr.Bad } {
-    let m = load_models(models_dir(), lang)?
+    let m = engine.load_models(engine.models_dir(), lang)?
     let t = asr.Transcription.new(m, lang)?
-    t.push(load_sound("${models_dir()}/test_$lang.wav")?)
+    t.push(engine.load_sound("${engine.models_dir()}/test_$lang.wav")?)
     t.finish()
     let out = ""
     while t.next(m) is .Some(ws) { joined(mut out, ws) }
@@ -29,10 +29,10 @@ test "it writes Dutch, from another sample rate" {
 
 /// As from a microphone: 0.1 s at a time, with silence after it, and a look at what is being said each second.
 fn spoken(lang: str) -> (str, u64, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { asr.Bad } {
-    let m = load_models(models_dir(), lang)?
+    let m = engine.load_models(engine.models_dir(), lang)?
     let t = asr.Transcription.new(m, lang)?
     t.live(m)
-    let sound = load_sound("${models_dir()}/test_$lang.wav")?
+    let sound = engine.load_sound("${engine.models_dir()}/test_$lang.wav")?
     for _ in 0..asr.RATE * 4 { sound.push(0.0) }
     let out = ""
     let looks: u64 = 0
@@ -60,10 +60,10 @@ test "live, the words come while one speaks" {
 
 test "live, a first sound in Dutch is not shown as English" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let m = load_models(models_dir(), "nl")?
+        let m = engine.load_models(engine.models_dir(), "nl")?
         let t = asr.Transcription.new(m, "nl")?
         t.live(m)
-        let sound = load_sound("${models_dir()}/test_nl.wav")?
+        let sound = engine.load_sound("${engine.models_dir()}/test_nl.wav")?
         let at: u64 = 0
         let first = ""
         while first == "" && at < sound.len() {
@@ -100,7 +100,7 @@ test "Speak asks for the language that was chosen, and Stop ends it" {
 
 test "words come in, and Clear takes them away" {
     let h = open("listening")
-    h.model.hear(.Text { lines: [Line { text: "Eerst dit.", start: 0.0, end: 2.0 }, Line { text: "Tot ziens.", start: 24.0, end: 25.0 }] })
+    h.model.hear(.Text { lines: [engine.Line { text: "Eerst dit.", start: 0.0, end: 2.0 }, engine.Line { text: "Tot ziens.", start: 24.0, end: 25.0 }] })
     h.redraw()
     assert h.model.lines.len() == 2 && h.model.soon == ""
     assert h.speak("page/all/lines/line1/text").contains("Tot ziens.")
@@ -137,11 +137,11 @@ test "the language stays the chosen one, unless one asks to find it out" {
 
 test "it finds out the language, and keeps the chosen one when it is not sure" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let l = load_detector(models_dir())?
+        let l = engine.load_detector(engine.models_dir())?
         for lang in ["en", "nl"] {
-            let sound = load_sound("${models_dir()}/test_$lang.wav")?
+            let sound = engine.load_sound("${engine.models_dir()}/test_$lang.wav")?
             let g = l.detect(sound, ["en", "nl", "es", "it", "pt"])
-            let ok = if g is .Some(x) { x.lang == lang && x.sure > SURE } else { false }
+            let ok = if g is .Some(x) { x.lang == lang && x.sure > engine.SURE } else { false }
             assert ok
         }
         assert l.detect(Vec.filled<f32>(32000, 0.0), ["en", "nl"]) is .None
@@ -150,7 +150,7 @@ test "it finds out the language, and keeps the chosen one when it is not sure" {
 
 test "a cut-off model is refused at every length" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let par = std.compress.gzip.decompress(read_model(models_dir(), "tinypar.tpar.gz")?, 1u64 << 30)?
+        let par = std.compress.gzip.decompress(engine.read_model(engine.models_dir(), "tinypar.tpar.gz")?, 1u64 << 30)?
         for part in 1..12u64 {
             let refused = false
             try { let _ = asr.Paragraphs.parse(par.slice(0, par.len() * part / 12))? } catch { asr.Bad { .. } => refused = true }
@@ -163,7 +163,7 @@ const STORY: str = "Ik ben opgegroeid in een klein dorp vlak bij de zee. Mijn va
 
 test "a new subject is a new paragraph, and a short text is one" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let p = load_paragraphs(models_dir())?
+        let p = engine.load_paragraphs(engine.models_dir())?
         let ws = std.text.split_whitespace(STORY)
         let found = p.breaks(ws, "nl")
         assert found.len() == 1
