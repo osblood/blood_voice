@@ -34,7 +34,7 @@ htts "Hello from Blood OS." -o hello.wav
 hvoice speak "Hello from Blood OS." -o hello.wav
 ```
 
-It needs Blood 0.0.28, and `blood_lib` and `poraui` beside this repo.
+It needs Blood 0.0.29, and `blood_lib` and `poraui` beside this repo.
 
 ```bash
 hvoice --file talk.wav --lang nl --paragraphs --names "Incubaid, Mycelium"

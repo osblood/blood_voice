@@ -9,7 +9,7 @@ fn wants_capture(args: Vec<str>) -> bool {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, std.Unsafe, mic.Queue, mic.Alsa } {
+    provide { std.os.Libc, std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, std.Unsafe, mic.Queue, mic.Alsa } {
         let args = std.os.args()
         if wants_capture(args) {
             return poraui.capture.command<Model, Msg>("Blood Voice", poraui.capture.Size { width: 760, height: 620 }, SCENES) { o => scene(o.scene) }
