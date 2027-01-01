@@ -2,6 +2,10 @@
 
 Blood Voice verifies every layer — math kernels, model parsing, live UI state transitions, and real-world human speech — against `tinyasr` as an automated referee.
 
+## Where It Comes From
+
+The speech recognizer is a pure-Blood port of [tinyasr](https://github.com/dkaraush/tinyasr) (Rust) using the same quantized Zipformer2 / Zapformer models, Silero VAD, TinyLID language detector, and TinyPar paragraph segmenter. Text to speech uses the Apache-2.0 Gradium Phonon 31M Q8\_0 model implemented directly in Blood.
+
 ## Running the Test Suite
 
 ```bash

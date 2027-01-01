@@ -30,6 +30,21 @@ Transcribed words go to `stdout`; timing statistics (`load`, `sound`, `words`, a
 
 <!-- mdbooklet:avoid-break-end -->
 
+## Supported Languages
+
+**Blood Voice always stays in the language you choose.** It never switches languages on its own unless you explicitly turn on **Find out** (window) or `--detect` (command line).
+
+<!-- mdbooklet:avoid-break-start -->
+
+| Feature | Languages | Where available |
+|---|---|---|
+| Speech to text | English, Dutch, Spanish, Italian, Portuguese | Window, command line and service |
+| Speech to text | Swedish, Danish, Norwegian (Bokmål & Nynorsk), Icelandic, Afrikaans | Command line (`--lang`) and the service |
+| Language detection | English, Dutch, Spanish, Italian, Portuguese | Desktop window (**Find out**) and CLI (`--detect`, `--which`) |
+| Text to speech | English (Phonon 31M Q8\_0) | Command line (`htts`, `hvoice speak`) and the service |
+
+<!-- mdbooklet:avoid-break-end -->
+
 ## Language Detection and Text Paragraphing
 
 Use `hvoice` without transcribing speech to identify languages across multiple files or to segment an existing plain-text document into paragraphs:
