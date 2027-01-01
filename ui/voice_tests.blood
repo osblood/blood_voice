@@ -4,6 +4,15 @@ namespace hvoice_ui
 const EN: str = "Hello, this is a test of the speech recognizer. The quick brown fox jumps over the lazy dog. Can you hear me?"
 const NL: str = "Goedemorgen, vandaag praten we over het weer in Nederland. Morgen gaat het regenen, maar overmorgen schijnt de zon weer."
 
+/// A machine without the models or the recordings cannot run these, such as one that only builds. Then the test says so and ends.
+fn left_out(with_sound: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    for f in ["en-es-it-pt.tzf.gz", "nl-sv-no-da-is-af.tzf.gz", "silero_vad.onnx.gz", "tinylid.bin.gz", "tinypar.tpar.gz", "test_en.wav", "test_nl.wav"] {
+        if f.ends_with(".wav") && !with_sound { continue }
+        if !(std.sys.Fs.exists("${engine.models_dir()}/$f") ?? false) { std.sys.Stdio.eprintln("LEFT OUT: no $f in ${engine.models_dir()} (make models, make samples)"); return true }
+    }
+    false
+}
+
 fn joined(mut out: str, ws: Vec<asr.Word>) {
     if out != "" { out.push(" ") }
     out.push(engine.text_of(ws))
@@ -20,11 +29,17 @@ fn whole(lang: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env } fa
 }
 
 test "it writes English" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { assert whole("en")? == EN }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(true) { return }
+        assert whole("en")? == EN
+    }
 }
 
 test "it writes Dutch, from another sample rate" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { assert whole("nl")? == NL }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(true) { return }
+        assert whole("nl")? == NL
+    }
 }
 
 /// As from a microphone: 0.1 s at a time, with silence after it, and a look at what is being said each second.
@@ -49,6 +64,7 @@ fn spoken(lang: str) -> (str, u64, bool) needs { std.tasks.Tasks, std.sys.Fs, st
 
 test "live, the words come while one speaks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(true) { return }
         for (lang, last) in [("en", "hear me?"), ("nl", "zon weer.")] {
             let (text, looks, empty) = spoken(lang)?
             assert text.ends_with(last)
@@ -60,6 +76,7 @@ test "live, the words come while one speaks" {
 
 test "live, a first sound in Dutch is not shown as English" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(true) { return }
         let m = engine.load_models(engine.models_dir(), "nl")?
         let t = asr.Transcription.new(m, "nl")?
         t.live(m)
@@ -137,6 +154,7 @@ test "the language stays the chosen one, unless one asks to find it out" {
 
 test "it finds out the language, and keeps the chosen one when it is not sure" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(true) { return }
         let l = engine.load_detector(engine.models_dir())?
         for lang in ["en", "nl"] {
             let sound = engine.load_sound("${engine.models_dir()}/test_$lang.wav")?
@@ -150,6 +168,7 @@ test "it finds out the language, and keeps the chosen one when it is not sure" {
 
 test "a cut-off model is refused at every length" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(false) { return }
         let par = std.compress.gzip.decompress(engine.read_model(engine.models_dir(), "tinypar.tpar.gz")?, 1u64 << 30)?
         for part in 1..12u64 {
             let refused = false
@@ -163,6 +182,7 @@ const STORY: str = "Ik ben opgegroeid in een klein dorp vlak bij de zee. Mijn va
 
 test "a new subject is a new paragraph, and a short text is one" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if left_out(false) { return }
         let p = engine.load_paragraphs(engine.models_dir())?
         let ws = std.text.split_whitespace(STORY)
         let found = p.breaks(ws, "nl")
