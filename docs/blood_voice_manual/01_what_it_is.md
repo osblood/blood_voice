@@ -2,6 +2,8 @@
 
 Blood Voice turns speech into text and text into speech directly on your own computer. No audio, transcript, or prompt leaves your machine.
 
+> **Part of Hero OS.** [Hero OS](https://bloodos.twin.tf/hero-os/) is all our apps together: one place to work for people and agents, on a machine that is yours. `hvoice` is one of them.
+
 <!-- mdbooklet:image width="90%" align="center" caption="Figure 1: Blood Voice after transcribing 53.4 seconds of Dutch speech in 3.7 seconds, with automatic paragraph breaks and language detection." -->
 ![Blood Voice window showing a transcribed Dutch recording](img/window.png)
 
