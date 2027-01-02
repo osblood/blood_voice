@@ -142,3 +142,20 @@ test "the news has only the lines that are new" {
     assert n.r#from == 1 && n.lines.len() == 2 && n.lines[0].text == "two and more" && n.soon == "fo"
     assert voice.voice.news(.None, b).lines.len() == 3
 }
+
+test "the service is busy while a job waits or runs, and while somebody speaks" {
+    let j = voice.voice.Jobs.new()
+    assert j.busy() == []
+    assert j.add(job("1", "a"), 0) && j.add(job("2", "a"), 0)
+    assert j.add(voice.voice.Work { id: "3", kind: .Listen, owner: "b" }, 0)
+    let _ = j.begin("1")
+    assert j.busy() == ["somebody speaks", "2 jobs are not over"]
+    let _ = j.cancel("2", "a")
+    let _ = j.cancel("3", "b")
+    // One that runs is only told to stop.
+    let _ = j.cancel("1", "a")
+    assert j.busy() == ["1 job is not over"]
+    let .Some(now) = j.get("1", "a") else { assert false; return }
+    let _ = j.tell(voice.voice.VoiceJob { state: .Done, ..now })
+    assert j.busy() == []
+}

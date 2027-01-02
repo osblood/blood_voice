@@ -37,6 +37,13 @@ priv layer App(methods: Vec<rpcbin.Method>, router: rpcbin.Peer, jobs: std.sync.
     }
     /// The files are always there for a call, also when many wait for their job.
     fn may_wait(index: u64) -> bool { waits(methods[index].full) }
+    fn rest() -> rpcbin.Resting {
+        let r = rpcbin.Resting { busy: jobs.with { mut j => j.busy() } }
+        let now = voice.now_secs()
+        let going = desk.with { mut d => d.going(now) }
+        for what in going { r.busy.push(what.clone()) }
+        r
+    }
 }
 
 fn waits(full: str) -> bool {

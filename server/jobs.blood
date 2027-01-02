@@ -99,6 +99,16 @@ pub fn Jobs.begin(mut j: Jobs, id: str) -> Option<Work> {
     j.all[i].work.take()
 }
 
+/// Why the service cannot stop: a job is only in memory, and so is what somebody speaks.
+pub fn Jobs.busy(j: Jobs) -> Vec<str> {
+    let (speak, work) = (j.listening(), 0u64)
+    for k in j.all { if k.job.kind != .Listen && !over(k.job.state) { work += 1 } }
+    let out: Vec<str> = []
+    if speak > 0 { out.push(if speak == 1 { "somebody speaks" } else { "$speak people speak" }) }
+    if work > 0 { out.push(if work == 1 { "1 job is not over" } else { "$work jobs are not over" }) }
+    out
+}
+
 /// How many people speak now.
 pub fn Jobs.listening(j: Jobs) -> u64 {
     let n: u64 = 0
