@@ -1,0 +1,43 @@
+# What is in this repo. hlab has the rules: `hlab make` lists what it can do here.
+# blood_voice: speech to text and text to speech. The programs: hvoice (the server and the command line, folder server/),
+# hvoice_ui (the window, folder ui/) and htts (only speaking, folder htts/). The service has the name blood_voice.
+
+[[program]]
+name = "hvoice"
+dir = "server"
+
+[[program]]
+name = "hvoice_ui"
+dir = "ui"
+kind = "window"
+
+[[program]]
+name = "htts"
+dir = "htts"
+kind = "tool"
+
+[[task]]
+name = "models"
+line = "The model for English, Spanish, Italian, Portuguese, for Dutch and the Nordic languages, and the small ones: speech, language, paragraphs (77 MB)"
+run = [["scripts/models.sh"]]
+
+[[task]]
+name = "models-tts"
+line = "The Phonon 31M English Q8_0 TTS model, default voice, and tokenizer (~65 MB, Apache-2.0)"
+run = [["scripts/models_tts.sh"]]
+
+[[task]]
+name = "samples"
+line = "Two short recordings for the tests, by the voices of a Mac"
+run = [["scripts/samples.sh"]]
+
+[[task]]
+name = "compare-setup"
+line = "Once: builds tinyasr as the referee, and fetches recordings of real people (100 MB)"
+run = [["scripts/compare_setup.sh"]]
+
+[[task]]
+name = "compare"
+line = "Compares with tinyasr on real voices, and writes docs/blood_voice_manual/05_results.md. PART=\"words names\" for some"
+after = ["release"]
+run = [["scripts/compare.sh"]]
